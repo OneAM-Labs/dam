@@ -69,6 +69,9 @@ pub fn export_project(project_name: &str, profile_name: Option<String>) {
 
     println!("Packing project '{}' using profile '{}' ({})", config.project.name, target_profile, profile.description);
 
+    let output_filename = format!("{}.dam", project_name);
+    let output_canonical = fs::canonicalize(&output_filename).ok();
+
     // 1. Build Tar.Gz Payload in memory
     let mut tar_gz_buffer = Vec::new();
     {
@@ -80,7 +83,11 @@ pub fn export_project(project_name: &str, profile_name: Option<String>) {
             let path = entry.path();
             if path.is_file() {
                 let clean_path = path.strip_prefix(".").unwrap().to_str().unwrap().replace("\\", "/");
-                
+
+                if is_same_output_file(path, &clean_path, &output_filename, output_canonical.as_deref()) {
+                    continue;
+                }
+
                 if is_allowed(&clean_path, &profile.include, &profile.exclude) {
                     tar.append_path_with_name(path, &clean_path).unwrap();
                 }
@@ -128,8 +135,7 @@ pub fn export_project(project_name: &str, profile_name: Option<String>) {
     };
     let meta_json = serde_json::to_string_pretty(&meta).unwrap();
 
-    // 4. Wrap everything in a Zip (.dam) file
-    let output_filename = format!("{}.dam", project_name);
+    // 4. Wrap everything in a Zip (.dam) file (truncating/overwriting any existing file)
     let file = File::create(&output_filename).unwrap();
     let mut zip = zip::ZipWriter::new(file);
     let options = FileOptions::default().compression_method(zip::CompressionMethod::Stored);
@@ -345,6 +351,25 @@ fn get_export_streams() -> Option<Vec<String>> {
     }
 }
 
+fn is_same_output_file(
+    entry_path: &Path,
+    clean_path: &str,
+    output_filename: &str,
+    output_canonical: Option<&Path>,
+) -> bool {
+    let normalized_output = output_filename.replace('\\', "/");
+    let normalized_output = normalized_output.trim_start_matches("./");
+    if clean_path == normalized_output {
+        return true;
+    }
+    if entry_path.extension().and_then(|e| e.to_str()) == Some("dam") {
+        if let (Some(target), Ok(candidate)) = (output_canonical, fs::canonicalize(entry_path)) {
+            return candidate == target;
+        }
+    }
+    false
+}
+
 fn is_allowed(path: &str, includes: &[String], excludes: &[String]) -> bool {
     let mut allowed = false;
     for inc in includes {
@@ -356,4 +381,65 @@ fn is_allowed(path: &str, includes: &[String], excludes: &[String]) -> bool {
         if Pattern::new(exc).unwrap().matches(path) { return false; }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_same_output_file;
+    use std::fs::{self, File};
+    use std::path::Path;
+
+    #[test]
+    fn skips_existing_output_archive_by_relative_name() {
+        assert!(is_same_output_file(
+            Path::new("./myproj.dam"),
+            "myproj.dam",
+            "myproj.dam",
+            None,
+        ));
+        assert!(is_same_output_file(
+            Path::new("./myproj.dam"),
+            "myproj.dam",
+            "./myproj.dam",
+            None,
+        ));
+        assert!(is_same_output_file(
+            Path::new("./out/myproj.dam"),
+            "out/myproj.dam",
+            "out\\myproj.dam",
+            None,
+        ));
+    }
+
+    #[test]
+    fn does_not_skip_unrelated_files() {
+        assert!(!is_same_output_file(
+            Path::new("./src/main.rs"),
+            "src/main.rs",
+            "myproj.dam",
+            None,
+        ));
+        assert!(!is_same_output_file(
+            Path::new("./other.dam"),
+            "other.dam",
+            "myproj.dam",
+            None,
+        ));
+    }
+
+    #[test]
+    fn skips_existing_output_archive_by_canonical_path() {
+        let temp_path = std::env::temp_dir().join("dam_issue49_test_archive.dam");
+        let _ = File::create(&temp_path).expect("create temp archive");
+        let canonical = fs::canonicalize(&temp_path).ok();
+
+        assert!(is_same_output_file(
+            &temp_path,
+            "different/relative/view.dam",
+            "some_other_form.dam",
+            canonical.as_deref(),
+        ));
+
+        let _ = fs::remove_file(&temp_path);
+    }
 }
