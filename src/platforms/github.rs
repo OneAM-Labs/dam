@@ -13,6 +13,8 @@ use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +24,68 @@ const MAX_ATTEMPTS: u32 = 6;
 const TREE_CHUNK_START: usize = 400;
 const TREE_CHUNK_MIN: usize = 25;
 const BLOB_CACHE_PATH: &str = ".dam/push_blob_cache.json";
+const PULL_BLOB_CACHE_PATH: &str = ".dam/pull_blob_cache.json";
+const BLOB_CONCURRENCY: usize = 6;
+
+fn normalize_git_path(path: &str) -> String {
+    let mut normalized = path.replace('\\', "/");
+    while let Some(stripped) = normalized.strip_prefix("./") {
+        normalized = stripped.to_string();
+    }
+    normalized.trim_start_matches('/').to_string()
+}
+
+fn is_empty_repo_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::CONFLICT
+}
+
+fn extract_commit_tree_sha(commit: &serde_json::Value) -> Option<&str> {
+    commit
+        .get("commit")
+        .and_then(|c| c.get("tree"))
+        .and_then(|t| t.get("sha"))
+        .and_then(|s| s.as_str())
+}
+
+/// Deduplicates files to upload by content hash and skips entries already in the repo's blob cache.
+fn collect_unique_upload_hashes(
+    files: &[FileEntry],
+    blob_cache: &HashMap<String, String>,
+) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for f in files {
+        if blob_cache.contains_key(&f.hash) {
+            continue;
+        }
+        if seen.insert(f.hash.clone()) {
+            targets.push((f.hash.clone(), normalize_git_path(&f.path)));
+        }
+    }
+    targets
+}
+
+/// Deduplicates remote blob SHAs and skips blobs already present in the pull cache and on disk.
+fn collect_unique_download_shas(
+    blob_shas: &[String],
+    pull_cache: &HashMap<String, String>,
+    objects_dir: &Path,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut missing = Vec::new();
+    for sha in blob_shas {
+        if sha.is_empty() || !seen.insert(sha.clone()) {
+            continue;
+        }
+        if let Some(dam_hash) = pull_cache.get(sha) {
+            if objects_dir.join(dam_hash).exists() {
+                continue;
+            }
+        }
+        missing.push(sha.clone());
+    }
+    missing
+}
 
 fn human_size(n: usize) -> String {
     let f = n as f64;
@@ -147,6 +211,272 @@ impl GitHubSync {
         if let Ok(s) = serde_json::to_string(&all) {
             let _ = fs::write(BLOB_CACHE_PATH, s);
         }
+    }
+
+    fn read_pull_blob_cache_file() -> HashMap<String, HashMap<String, String>> {
+        fs::read_to_string(PULL_BLOB_CACHE_PATH)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// GitHub blob sha -> dam-hash for blobs already downloaded from THIS repo.
+    fn load_pull_blob_cache(&self) -> HashMap<String, String> {
+        Self::read_pull_blob_cache_file()
+            .remove(&self.blob_cache_key())
+            .unwrap_or_default()
+    }
+
+    fn save_pull_blob_cache(&self, cache: &HashMap<String, String>) {
+        let mut all = Self::read_pull_blob_cache_file();
+        all.insert(self.blob_cache_key(), cache.clone());
+        if let Ok(s) = serde_json::to_string(&all) {
+            let _ = fs::write(PULL_BLOB_CACHE_PATH, s);
+        }
+    }
+
+    /// GET with retry/backoff for transient network failures, 429, 5xx, and secondary rate limits.
+    fn get_retry(
+        &self,
+        url: &str,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<reqwest::blocking::Response, Box<dyn Error>> {
+        use reqwest::StatusCode as S;
+        let mut delay_ms: u64 = 500;
+        let mut last_err = String::new();
+
+        for attempt in 1..=MAX_ATTEMPTS {
+            let mut wait_ms = delay_ms;
+            match self.client.get(url).timeout(timeout).send() {
+                Ok(res) => {
+                    let st = res.status();
+                    if st.is_success() {
+                        return Ok(res);
+                    }
+                    let retry_after = res
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse::<u64>().ok());
+                    let remaining_zero = res
+                        .headers()
+                        .get("x-ratelimit-remaining")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|v| v.trim() == "0")
+                        .unwrap_or(false);
+                    let detail = Self::format_api_response(res);
+                    let lower = detail.to_lowercase();
+
+                    let hard_rate_limit =
+                        st == S::FORBIDDEN && remaining_zero && retry_after.is_none();
+                    let retryable = !hard_rate_limit
+                        && (st == S::TOO_MANY_REQUESTS
+                            || st.is_server_error()
+                            || (st == S::FORBIDDEN
+                                && (retry_after.is_some() || lower.contains("rate limit"))));
+                    if !retryable {
+                        return Err(format!("{} failed:\n{}", label, detail).into());
+                    }
+                    if let Some(s) = retry_after {
+                        wait_ms = s.max(1) * 1000;
+                    }
+                    last_err = detail;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+
+            if attempt < MAX_ATTEMPTS {
+                thread::sleep(Duration::from_millis(wait_ms));
+                delay_ms = (delay_ms * 2).min(10_000);
+            }
+        }
+        Err(format!("{} failed after {} attempts:\n{}", label, MAX_ATTEMPTS, last_err).into())
+    }
+
+    /// Bootstraps an empty GitHub repository via the Contents API so the Git Data API
+    /// (blobs, trees, commits, refs) becomes available, and polls until the commit is readable.
+    fn bootstrap_empty_repo(&self) -> Result<(), Box<dyn Error>> {
+        println!(
+            "💡 Empty repository detected. Bootstrapping initial commit to initialize GitHub Git DB..."
+        );
+        // Any previously cached blob SHAs cannot exist in a freshly initialized empty repo.
+        self.clear_blob_cache();
+
+        let init_url = format!(
+            "https://api.github.com/repos/{}/{}/contents/.dam_keep",
+            self.owner, self.repo
+        );
+        let init_body = serde_json::json!({
+            "message": "Initialize DAM Reservoir",
+            "content": general_purpose::STANDARD.encode("Initialized by DAM Cloud Sync.")
+        });
+        let init_res = self.client.put(&init_url).json(&init_body).send()?;
+        if !init_res.status().is_success() {
+            return Err(format!(
+                "Failed to bootstrap empty repository:\n{}",
+                Self::format_api_response(init_res)
+            )
+            .into());
+        }
+
+        let bootstrap_commit_sha = init_res
+            .json::<serde_json::Value>()
+            .ok()
+            .and_then(|v| v["commit"]["sha"].as_str().map(String::from));
+
+        if let Some(commit_sha) = bootstrap_commit_sha {
+            let verify_url = format!(
+                "https://api.github.com/repos/{}/{}/git/commits/{}",
+                self.owner, self.repo, commit_sha
+            );
+            let mut delay_ms = 300u64;
+            for _ in 0..10 {
+                if let Ok(resp) = self.client.get(&verify_url).send() {
+                    if resp.status().is_success() {
+                        return Ok(());
+                    }
+                }
+                thread::sleep(Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(1500);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(1500));
+        }
+
+        Ok(())
+    }
+
+    /// Concurrently downloads any blobs not already present in `.dam/objects` and updates `pull_cache`.
+    fn download_missing_blobs(
+        &self,
+        blob_shas: &[String],
+        pull_cache: &mut HashMap<String, String>,
+    ) -> Result<usize, Box<dyn Error>> {
+        let objects_dir = Path::new(".dam/objects");
+        fs::create_dir_all(objects_dir)?;
+        let missing = collect_unique_download_shas(blob_shas, pull_cache, objects_dir);
+        if missing.is_empty() {
+            return Ok(0);
+        }
+
+        let total = missing.len();
+        let next_idx = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let downloaded_map: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let worker_count = BLOB_CONCURRENCY.min(total).max(1);
+
+        thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| {
+                    loop {
+                        if abort.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= total {
+                            break;
+                        }
+                        let blob_sha = &missing[idx];
+                        let blob_url = format!(
+                            "https://api.github.com/repos/{}/{}/git/blobs/{}",
+                            self.owner, self.repo, blob_sha
+                        );
+                        let res = match self.get_retry(
+                            &blob_url,
+                            Duration::from_secs(90),
+                            &format!("blob download {}", &blob_sha[..blob_sha.len().min(8)]),
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let mut err_guard = first_err.lock().unwrap();
+                                if err_guard.is_none() {
+                                    *err_guard = Some(e.to_string());
+                                }
+                                abort.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        };
+
+                        let blob_json: serde_json::Value = match res.json() {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let mut err_guard = first_err.lock().unwrap();
+                                if err_guard.is_none() {
+                                    *err_guard = Some(format!("Failed to parse blob {}: {}", blob_sha, e));
+                                }
+                                abort.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        };
+
+                        let b64 = blob_json["content"].as_str().unwrap_or("").replace('\n', "");
+                        let raw_data = match general_purpose::STANDARD.decode(&b64) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                let mut err_guard = first_err.lock().unwrap();
+                                if err_guard.is_none() {
+                                    *err_guard = Some(format!("Failed to decode blob {}: {}", blob_sha, e));
+                                }
+                                abort.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        };
+
+                        let mut hasher = Sha256::new();
+                        hasher.update(&raw_data);
+                        let dam_hash = format!("{:x}", hasher.finalize());
+
+                        let dest_obj = objects_dir.join(&dam_hash);
+                        if !dest_obj.exists() {
+                            let tmp_obj = objects_dir.join(format!("{}.tmp.{}", dam_hash, idx));
+                            let write_res: Result<(), String> = (|| {
+                                let compressed_file =
+                                    File::create(&tmp_obj).map_err(|e| e.to_string())?;
+                                let mut encoder =
+                                    ZlibEncoder::new(compressed_file, Compression::default());
+                                encoder.write_all(&raw_data).map_err(|e| e.to_string())?;
+                                encoder.finish().map_err(|e| e.to_string())?;
+                                if let Err(e) = fs::rename(&tmp_obj, &dest_obj) {
+                                    let _ = fs::remove_file(&tmp_obj);
+                                    if !dest_obj.exists() {
+                                        return Err(e.to_string());
+                                    }
+                                }
+                                Ok(())
+                            })();
+                            if let Err(e) = write_res {
+                                let mut err_guard = first_err.lock().unwrap();
+                                if err_guard.is_none() {
+                                    *err_guard = Some(format!("Failed to store object {}: {}", dam_hash, e));
+                                }
+                                abort.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+
+                        downloaded_map
+                            .lock()
+                            .unwrap()
+                            .insert(blob_sha.clone(), dam_hash);
+                    }
+                });
+            }
+        });
+
+        let downloaded = downloaded_map.into_inner().unwrap();
+        let count = downloaded.len();
+        pull_cache.extend(downloaded);
+        self.save_pull_blob_cache(pull_cache);
+
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err.into());
+        }
+
+        Ok(count)
     }
 
     /// POST with retry/backoff. Retries timeouts, connection errors, 409/404 (fresh-repo
@@ -453,6 +783,21 @@ impl SyncProvider for GitHubSync {
         );
         let commits_resp = self.client.get(&commits_url).send()?;
 
+        if is_empty_repo_status(commits_resp.status()) {
+            // Empty GitHub repository (no initial commit yet): all local seals are ahead, 0 behind.
+            return Ok((local_seals.len(), 0));
+        }
+
+        if commits_resp.status() == reqwest::StatusCode::NOT_FOUND {
+            // Distinguish a non-existent repository from a stream/branch not yet pushed.
+            let repo_url = format!("https://api.github.com/repos/{}/{}", self.owner, self.repo);
+            if let Ok(repo_resp) = self.client.get(&repo_url).send() {
+                if repo_resp.status().is_success() {
+                    return Ok((local_seals.len(), 0));
+                }
+            }
+        }
+
         if !commits_resp.status().is_success() {
             return Err(format!(
                 "GitHub API error while checking commits for '{}':\n{}",
@@ -545,9 +890,12 @@ impl SyncProvider for GitHubSync {
         let mut base_git_sha = None;
         let mut base_seal_id = None;
         let mut parent_shas = Vec::new();
+        let mut repo_is_empty = false;
 
         if let Ok(resp) = commits_resp {
-            if resp.status().is_success() {
+            if is_empty_repo_status(resp.status()) {
+                repo_is_empty = true;
+            } else if resp.status().is_success() {
                 let commits: Vec<serde_json::Value> = resp.json()?;
                 if let Some(head_commit) = commits.first() {
                     if let Some(s) = head_commit["sha"].as_str() {
@@ -560,12 +908,7 @@ impl SyncProvider for GitHubSync {
                     let sid = Self::extract_seal_id(msg, sha);
                     if Path::new(&format!(".dam/seals/{}.json", sid)).exists() {
                         base_seal_id = Some(sid);
-                        if let Some(tree_sha) = c
-                            .get("commit")
-                            .and_then(|cm| cm.get("tree"))
-                            .and_then(|t| t.get("sha"))
-                            .and_then(|s| s.as_str())
-                        {
+                        if let Some(tree_sha) = extract_commit_tree_sha(c) {
                             base_git_sha = Some(tree_sha.to_string());
                         }
                         break;
@@ -574,7 +917,9 @@ impl SyncProvider for GitHubSync {
             }
         }
 
-        if parent_shas.is_empty() {
+        if repo_is_empty {
+            self.bootstrap_empty_repo()?;
+        } else if parent_shas.is_empty() {
             let base_stream = meta.target.as_deref().unwrap_or("main");
             println!(
                 "  ↳ Brand new remote stream detected. Stitching history to base stream '{}'...",
@@ -611,36 +956,19 @@ impl SyncProvider for GitHubSync {
                 }
             }
 
-            let commits_res = self
-                .client
-                .get(format!(
-                    "https://api.github.com/repos/{}/{}/commits",
-                    self.owner, self.repo
-                ))
-                .send()?;
-            if commits_res.status() == reqwest::StatusCode::CONFLICT {
-                println!(
-                    "💡 Empty repository detected. Bootstrapping initial structure to initialize Git DB..."
-                );
-                let init_url = format!(
-                    "https://api.github.com/repos/{}/{}/contents/.dam_keep",
-                    self.owner, self.repo
-                );
-                let init_body = serde_json::json!({
-                    "message": "Initialize DAM Reservoir",
-                    "content": general_purpose::STANDARD.encode("Initialized by DAM Cloud Sync.")
-                });
-                let init_res = self.client.put(&init_url).json(&init_body).send()?;
-                if !init_res.status().is_success() {
-                    return Err(format!(
-                        "Failed to bootstrap empty repository:\n{}",
-                        Self::format_api_response(init_res)
-                    )
-                    .into());
+            if parent_shas.is_empty() {
+                let commits_res = self
+                    .client
+                    .get(format!(
+                        "https://api.github.com/repos/{}/{}/commits?per_page=1",
+                        self.owner, self.repo
+                    ))
+                    .send()?;
+                if is_empty_repo_status(commits_res.status()) {
+                    self.bootstrap_empty_repo()?;
+                } else if commits_res.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Err("Repository not found. Please ensure target repository exists and permissions are correct.".into());
                 }
-                thread::sleep(Duration::from_millis(1500));
-            } else if commits_res.status() == reqwest::StatusCode::NOT_FOUND {
-                return Err("Repository not found. Please ensure target repository exists and permissions are correct.".into());
             }
         }
 
@@ -679,20 +1007,31 @@ impl SyncProvider for GitHubSync {
             }
         }
 
+        let base_file_map: HashMap<String, &str> = base_seal_files
+            .iter()
+            .map(|bf| (normalize_git_path(&bf.path), bf.hash.as_str()))
+            .collect();
+
         let mut changed_files = Vec::new();
         let mut active_paths = HashSet::new();
 
         for hf in &latest_seal.files {
-            if hf.path.starts_with(".dam/") || hf.is_dir {
+            if hf.is_dir {
                 continue;
             }
-            active_paths.insert(hf.path.clone());
-            if let Some(bf) = base_seal_files.iter().find(|x| x.path == hf.path) {
-                if bf.hash != hf.hash {
-                    changed_files.push(hf.clone());
-                }
-            } else {
-                changed_files.push(hf.clone());
+            let norm_path = normalize_git_path(&hf.path);
+            if norm_path.is_empty() || norm_path.starts_with(".dam/") {
+                continue;
+            }
+            active_paths.insert(norm_path.clone());
+            let changed = match base_file_map.get(&norm_path) {
+                Some(&base_hash) => base_hash != hf.hash,
+                None => true,
+            };
+            if changed {
+                let mut entry = hf.clone();
+                entry.path = norm_path;
+                changed_files.push(entry);
             }
         }
 
@@ -704,87 +1043,190 @@ impl SyncProvider for GitHubSync {
         );
         let mut tree_items = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
-        let (mut uploaded, mut reused, mut bytes_sent) = (0usize, 0usize, 0u64);
+        let mut reused = 0usize;
         let started = Instant::now();
-        println!("📦 {} file(s) to upload.", total);
+        println!("📦 {} file(s) to sync.", total);
 
-        for (i, file_entry) in changed_files.iter().enumerate() {
-            let n = i + 1;
-            let obj_path = Path::new(".dam/objects").join(&file_entry.hash);
+        let unique_uploads = collect_unique_upload_hashes(&changed_files, &blob_cache);
+        let mut upload_jobs: Vec<(String, String)> = Vec::new();
+        let mut invalid_hashes: HashSet<String> = HashSet::new();
+
+        for (hash, sample_path) in unique_uploads {
+            let obj_path = Path::new(".dam/objects").join(&hash);
             if !obj_path.exists() {
-                println!(
-                    "  [{}/{}] ⚠️ Object {} missing for {}. Skipping.",
-                    n, total, file_entry.hash, file_entry.path
-                );
-                skipped.push(file_entry.path.clone());
+                println!("  ⚠️ Object {} missing for {}. Skipping.", hash, sample_path);
+                invalid_hashes.insert(hash);
                 continue;
             }
-
-            // Resume / dedupe: identical content (or a previous interrupted push) is never re-sent.
-            if let Some(sha) = blob_cache.get(&file_entry.hash) {
-                reused += 1;
-                println!("  [{}/{}] ↺ {} (already uploaded)", n, total, file_entry.path);
-                tree_items.push(serde_json::json!({ "path": file_entry.path, "mode": "100644", "type": "blob", "sha": sha }));
-                continue;
-            }
-
-            let compressed_file = File::open(&obj_path)?;
-            let mut decoder = ZlibDecoder::new(compressed_file);
-            let mut raw_data = Vec::new();
-            decoder.read_to_end(&mut raw_data)?;
-            let raw_len = raw_data.len();
-
-            if raw_len > MAX_BLOB_BYTES {
-                println!(
-                    "  [{}/{}] ⛔ {} is {} - over GitHub's 100 MB limit. NOT uploaded.",
-                    n, total, file_entry.path, human_size(raw_len)
-                );
-                skipped.push(file_entry.path.clone());
-                continue;
-            }
-            if raw_len > WARN_BLOB_BYTES {
-                println!("  ⚠️ {} is large ({}); this may take a while.", file_entry.path, human_size(raw_len));
-            }
-
-            println!("  [{}/{}] ⬆ {} ({})", n, total, file_entry.path, human_size(raw_len));
-            let b64_content = general_purpose::STANDARD.encode(&raw_data);
-            drop(raw_data);
-            let blob_body = serde_json::json!({ "content": b64_content, "encoding": "base64" });
-            drop(b64_content);
-
-            // Allow more time for bigger files: 60s base + 15s per MB, capped at 15 min.
-            let timeout = Duration::from_secs((60 + (raw_len as u64 / 1_048_576) * 15).min(900));
-            let res = match self.post_retry(
-                &blob_url,
-                &blob_body,
-                timeout,
-                &format!("blob upload for {}", file_entry.path),
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    self.save_blob_cache(&blob_cache); // keep progress for the next attempt
-                    return Err(e);
-                }
-            };
-            let sha = res
-                .json::<serde_json::Value>()?["sha"]
-                .as_str()
-                .ok_or("GitHub returned no sha for the uploaded blob")?
-                .to_string();
-
-            uploaded += 1;
-            bytes_sent += raw_len as u64;
-            blob_cache.insert(file_entry.hash.clone(), sha.clone());
-            if uploaded % 20 == 0 {
-                self.save_blob_cache(&blob_cache);
-            }
-            tree_items.push(serde_json::json!({ "path": file_entry.path, "mode": "100644", "type": "blob", "sha": sha }));
+            upload_jobs.push((hash, sample_path));
         }
-        self.save_blob_cache(&blob_cache);
+
+        let upload_total = upload_jobs.len();
+        let uploaded_count = AtomicUsize::new(0);
+        let bytes_sent_atomic = AtomicUsize::new(0);
+        let skipped_hashes_mutex: Mutex<HashSet<String>> = Mutex::new(invalid_hashes);
+
+        if upload_total > 0 {
+            let next_idx = AtomicUsize::new(0);
+            let abort = AtomicBool::new(false);
+            let new_blobs: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
+            let first_err: Mutex<Option<String>> = Mutex::new(None);
+            let worker_count = BLOB_CONCURRENCY.min(upload_total).max(1);
+
+            println!(
+                "⬆️  Uploading {} unique blob(s) with {} parallel worker(s)...",
+                upload_total, worker_count
+            );
+
+            thread::scope(|s| {
+                for _ in 0..worker_count {
+                    s.spawn(|| {
+                        loop {
+                            if abort.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= upload_total {
+                                break;
+                            }
+                            let (ref hash, ref sample_path) = upload_jobs[idx];
+                            let obj_path = Path::new(".dam/objects").join(hash);
+
+                            let raw_data = match (|| -> Result<Vec<u8>, String> {
+                                let compressed_file =
+                                    File::open(&obj_path).map_err(|e| e.to_string())?;
+                                let mut decoder = ZlibDecoder::new(compressed_file);
+                                let mut buf = Vec::new();
+                                decoder.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+                                Ok(buf)
+                            })() {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    let mut guard = first_err.lock().unwrap();
+                                    if guard.is_none() {
+                                        *guard = Some(format!("Failed reading {}: {}", sample_path, e));
+                                    }
+                                    abort.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            };
+
+                            let raw_len = raw_data.len();
+                            if raw_len > MAX_BLOB_BYTES {
+                                println!(
+                                    "  ⛔ {} is {} - over GitHub's 100 MB limit. NOT uploaded.",
+                                    sample_path,
+                                    human_size(raw_len)
+                                );
+                                skipped_hashes_mutex.lock().unwrap().insert(hash.clone());
+                                continue;
+                            }
+                            if raw_len > WARN_BLOB_BYTES {
+                                println!(
+                                    "  ⚠️ {} is large ({}); this may take a while.",
+                                    sample_path,
+                                    human_size(raw_len)
+                                );
+                            }
+
+                            let b64_content = general_purpose::STANDARD.encode(&raw_data);
+                            drop(raw_data);
+                            let blob_body =
+                                serde_json::json!({ "content": b64_content, "encoding": "base64" });
+                            drop(b64_content);
+
+                            // Allow more time for bigger files: 60s base + 15s per MB, capped at 15 min.
+                            let timeout =
+                                Duration::from_secs((60 + (raw_len as u64 / 1_048_576) * 15).min(900));
+                            let res = match self.post_retry(
+                                &blob_url,
+                                &blob_body,
+                                timeout,
+                                &format!("blob upload for {}", sample_path),
+                            ) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    let mut guard = first_err.lock().unwrap();
+                                    if guard.is_none() {
+                                        *guard = Some(e.to_string());
+                                    }
+                                    abort.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            };
+
+                            let sha = match res
+                                .json::<serde_json::Value>()
+                                .map_err(|e| e.to_string())
+                                .and_then(|v| {
+                                    v["sha"]
+                                        .as_str()
+                                        .map(String::from)
+                                        .ok_or_else(|| "GitHub returned no sha for the uploaded blob".to_string())
+                                }) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    let mut guard = first_err.lock().unwrap();
+                                    if guard.is_none() {
+                                        *guard = Some(e);
+                                    }
+                                    abort.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            };
+
+                            let done = uploaded_count.fetch_add(1, Ordering::Relaxed) + 1;
+                            bytes_sent_atomic.fetch_add(raw_len, Ordering::Relaxed);
+                            println!(
+                                "  [{}/{}] ⬆ {} ({})",
+                                done,
+                                upload_total,
+                                sample_path,
+                                human_size(raw_len)
+                            );
+                            new_blobs.lock().unwrap().insert(hash.clone(), sha);
+                        }
+                    });
+                }
+            });
+
+            blob_cache.extend(new_blobs.into_inner().unwrap());
+            self.save_blob_cache(&blob_cache);
+
+            if let Some(err) = first_err.into_inner().unwrap() {
+                return Err(err.into());
+            }
+        }
+
+        let skipped_hashes = skipped_hashes_mutex.into_inner().unwrap();
+        let uploaded_hashes: HashSet<&str> = upload_jobs.iter().map(|(h, _)| h.as_str()).collect();
+        let uploaded = uploaded_count.load(Ordering::Relaxed);
+        let bytes_sent = bytes_sent_atomic.load(Ordering::Relaxed);
+
+        for file_entry in &changed_files {
+            if skipped_hashes.contains(&file_entry.hash) {
+                skipped.push(file_entry.path.clone());
+                continue;
+            }
+            if let Some(sha) = blob_cache.get(&file_entry.hash) {
+                if !uploaded_hashes.contains(file_entry.hash.as_str()) {
+                    reused += 1;
+                }
+                tree_items.push(serde_json::json!({
+                    "path": file_entry.path,
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": sha
+                }));
+            } else {
+                skipped.push(file_entry.path.clone());
+            }
+        }
+
         println!(
             "✓ Blobs done: {} uploaded ({}), {} reused, {} skipped in {:.1}s.",
             uploaded,
-            human_size(bytes_sent as usize),
+            human_size(bytes_sent),
             reused,
             skipped.len(),
             started.elapsed().as_secs_f32()
@@ -795,10 +1237,13 @@ impl SyncProvider for GitHubSync {
                 println!("    - {}", p);
             }
         }
-        // Explicitly delete files from remote tree that no longer exist in our active seal
-        for remote_p in remote_paths {
-            if !active_paths.contains(&remote_p) && !remote_p.starts_with(".dam/") {
-                tree_items.push(serde_json::json!({ "path": remote_p, "mode": "100644", "type": "blob", "sha": serde_json::Value::Null }));
+        // Explicitly delete files from remote tree only when extending an existing base_tree
+        if base_git_sha.is_some() {
+            for remote_p in remote_paths {
+                let norm_remote = normalize_git_path(&remote_p);
+                if !active_paths.contains(&norm_remote) && !norm_remote.starts_with(".dam/") {
+                    tree_items.push(serde_json::json!({ "path": norm_remote, "mode": "100644", "type": "blob", "sha": serde_json::Value::Null }));
+                }
             }
         }
 
@@ -850,21 +1295,15 @@ impl SyncProvider for GitHubSync {
                 self.owner, self.repo
             );
             let create_ref_body = serde_json::json!({ "ref": format!("refs/heads/{}", stream), "sha": new_commit_sha });
-            let create_res = self
-                .client
-                .post(&create_ref_url)
-                .json(&create_ref_body)
-                .send()?;
-            if !create_res.status().is_success() {
-                return Err(format!(
-                    "Could not create stream reference on GitHub: {}",
-                    create_res.text()?
-                )
-                .into());
-            }
+            self.post_retry(
+                &create_ref_url,
+                &create_ref_body,
+                Duration::from_secs(60),
+                &format!("creating stream reference refs/heads/{}", stream),
+            )?;
         }
 
-        self.clear_blob_cache();
+        // Keep blob_cache persisted for subsequent pushes (auto-cleared on 422 or empty-repo bootstrap).
 
         println!(
             "✓ Successfully pushed stream '{}' to remote repository natively!",
@@ -969,6 +1408,11 @@ impl SyncProvider for GitHubSync {
         );
         let commits_resp = self.client.get(&commits_url).send()?;
 
+        if is_empty_repo_status(commits_resp.status()) {
+            println!("ℹ️  Remote repository is empty (no commits yet). Nothing to pull.");
+            return Ok(());
+        }
+
         if !commits_resp.status().is_success() {
             return Err(format!(
                 "Could not find remote stream '{}'.\n{}",
@@ -1040,6 +1484,9 @@ impl SyncProvider for GitHubSync {
 
         let mut current_remote_seal_id = None;
         let mut tree_cache: HashMap<String, serde_json::Value> = HashMap::new();
+        let mut pull_blob_cache = self.load_pull_blob_cache();
+        let pull_started = Instant::now();
+        let mut total_downloaded_blobs = 0usize;
 
         for (commit, new_seal_id) in missing_commits {
             let commit_sha = commit["sha"].as_str().unwrap();
@@ -1055,88 +1502,76 @@ impl SyncProvider for GitHubSync {
                 raw_commit_msg.clone()
             };
 
-            let commit_obj_url = format!(
-                "https://api.github.com/repos/{}/{}/git/commits/{}",
-                self.owner, self.repo, commit_sha
-            );
-            println!("   ⬇️  Fetching tree metadata for commit {}...", commit_sha);
-            let commit_obj_resp = self.client.get(&commit_obj_url).send()?;
-            if !commit_obj_resp.status().is_success() {
-                return Err(format!(
-                    "Failed to download commit object {}:\n{}",
-                    commit_sha,
-                    Self::format_api_response(commit_obj_resp)
-                )
-                .into());
-            }
-            let commit_obj: serde_json::Value = commit_obj_resp.json()?;
-            let tree_sha = commit_obj["tree"]["sha"]
-                .as_str()
-                .ok_or("Invalid commit object returned from GitHub")?;
+            // Avoid redundant GET /git/commits/{sha} when /commits already provided tree.sha.
+            let tree_sha = if let Some(sha) = extract_commit_tree_sha(&commit) {
+                sha.to_string()
+            } else {
+                let commit_obj_url = format!(
+                    "https://api.github.com/repos/{}/{}/git/commits/{}",
+                    self.owner, self.repo, commit_sha
+                );
+                println!("   ⬇️  Fetching tree metadata for commit {}...", commit_sha);
+                let commit_obj_resp = self.get_retry(
+                    &commit_obj_url,
+                    Duration::from_secs(60),
+                    &format!("commit metadata {}", &commit_sha[..commit_sha.len().min(8)]),
+                )?;
+                let commit_obj: serde_json::Value = commit_obj_resp.json()?;
+                commit_obj["tree"]["sha"]
+                    .as_str()
+                    .ok_or("Invalid commit object returned from GitHub")?
+                    .to_string()
+            };
 
             let tree_url = format!(
                 "https://api.github.com/repos/{}/{}/git/trees/{}?recursive=1",
                 self.owner, self.repo, tree_sha
             );
-            println!("   ⬇️  Downloading tree {} for commit {}...", tree_sha, commit_sha);
-            let tree_json = if let Some(cached) = tree_cache.get(tree_sha) {
+            let tree_json = if let Some(cached) = tree_cache.get(&tree_sha) {
                 cached.clone()
             } else {
-                let tree_resp = self.client.get(&tree_url).send()?;
-                if !tree_resp.status().is_success() {
-                    return Err(format!(
-                        "Failed to download tree for commit {}:\n{}",
-                        commit_sha,
-                        Self::format_api_response(tree_resp)
-                    )
-                    .into());
-                }
+                println!(
+                    "   ⬇️  Downloading tree {} for commit {}...",
+                    &tree_sha[..tree_sha.len().min(8)],
+                    &commit_sha[..commit_sha.len().min(8)]
+                );
+                let tree_resp = self.get_retry(
+                    &tree_url,
+                    Duration::from_secs(90),
+                    &format!("tree {}", &tree_sha[..tree_sha.len().min(8)]),
+                )?;
                 let json: serde_json::Value = tree_resp.json()?;
-                tree_cache.insert(tree_sha.to_string(), json.clone());
+                tree_cache.insert(tree_sha.clone(), json.clone());
                 json
             };
 
-            let mut new_files = Vec::new();
+            let mut tree_entries: Vec<(String, String)> = Vec::new();
+            let mut blob_shas: Vec<String> = Vec::new();
 
             if let Some(tree_arr) = tree_json["tree"].as_array() {
                 for item in tree_arr {
                     if item["type"] != "blob" {
                         continue;
                     }
-                    let path = item["path"].as_str().unwrap().to_string();
-                    if path.starts_with(".dam/") {
+                    let path = item["path"].as_str().unwrap_or("").to_string();
+                    if path.is_empty() || path.starts_with(".dam/") {
                         continue;
                     }
-
-                    let blob_sha = item["sha"].as_str().unwrap();
-                    let blob_url = format!(
-                        "https://api.github.com/repos/{}/{}/git/blobs/{}",
-                        self.owner, self.repo, blob_sha
-                    );
-                    let blob_res = self.client.get(&blob_url).send()?;
-                    if !blob_res.status().is_success() {
-                        continue;
+                    if let Some(blob_sha) = item["sha"].as_str() {
+                        tree_entries.push((path, blob_sha.to_string()));
+                        blob_shas.push(blob_sha.to_string());
                     }
+                }
+            }
 
-                    let blob_json: serde_json::Value = blob_res.json()?;
-                    let b64 = blob_json["content"].as_str().unwrap().replace('\n', "");
-                    let raw_data = general_purpose::STANDARD.decode(&b64)?;
+            total_downloaded_blobs += self.download_missing_blobs(&blob_shas, &mut pull_blob_cache)?;
 
-                    let mut hasher = Sha256::new();
-                    hasher.update(&raw_data);
-                    let dam_hash = format!("{:x}", hasher.finalize());
-
-                    let dest_obj = Path::new(".dam/objects").join(&dam_hash);
-                    if !dest_obj.exists() {
-                        let compressed_file = File::create(&dest_obj)?;
-                        let mut encoder = ZlibEncoder::new(compressed_file, Compression::default());
-                        encoder.write_all(&raw_data)?;
-                        encoder.finish()?;
-                    }
-
+            let mut new_files = Vec::new();
+            for (path, blob_sha) in tree_entries {
+                if let Some(dam_hash) = pull_blob_cache.get(&blob_sha) {
                     new_files.push(FileEntry {
                         path,
-                        hash: dam_hash,
+                        hash: dam_hash.clone(),
                         is_dir: false,
                     });
                 }
@@ -1170,6 +1605,11 @@ impl SyncProvider for GitHubSync {
             fs::write(path, serde_json::to_string_pretty(&new_seal)?)?;
             current_remote_seal_id = Some(new_seal_id);
         }
+        println!(
+            "✓ Downloaded {} unique new blob(s) in {:.1}s.",
+            total_downloaded_blobs,
+            pull_started.elapsed().as_secs_f32()
+        );
         // 5. INTERACTIVE DIVERGENCE RESOLUTION
         if is_diverged {
             let local_id = original_local_seal_id.as_ref().unwrap();
@@ -1291,10 +1731,13 @@ impl SyncProvider for GitHubSync {
             "https://api.github.com/repos/{}/{}/git/trees/{}?recursive=1",
             self.owner, self.repo, head_sha
         );
-        let tree_json: serde_json::Value = self.client.get(&tree_url).send()?.json()?;
+        let tree_json: serde_json::Value = self
+            .get_retry(&tree_url, Duration::from_secs(90), &format!("PR #{} tree", number))?
+            .json()?;
 
         fs::create_dir_all(".dam/objects")?;
-        let mut files = Vec::new();
+        let mut tree_entries: Vec<(String, String)> = Vec::new();
+        let mut blob_shas: Vec<String> = Vec::new();
 
         if let Some(tree_arr) = tree_json["tree"].as_array() {
             for item in tree_arr {
@@ -1302,39 +1745,26 @@ impl SyncProvider for GitHubSync {
                     continue;
                 }
                 let path = item["path"].as_str().unwrap_or("").to_string();
-                if path.starts_with(".dam/") {
+                if path.is_empty() || path.starts_with(".dam/") {
                     continue;
                 }
-
                 let blob_sha = item["sha"].as_str().unwrap_or("");
-                let blob_url = format!(
-                    "https://api.github.com/repos/{}/{}/git/blobs/{}",
-                    self.owner, self.repo, blob_sha
-                );
-                let blob_res = self.client.get(&blob_url).send()?;
-                if !blob_res.status().is_success() {
-                    continue;
+                if !blob_sha.is_empty() {
+                    tree_entries.push((path, blob_sha.to_string()));
+                    blob_shas.push(blob_sha.to_string());
                 }
+            }
+        }
 
-                let blob_json: serde_json::Value = blob_res.json()?;
-                let b64 = blob_json["content"].as_str().unwrap_or("").replace('\n', "");
-                let raw_data = general_purpose::STANDARD.decode(&b64)?;
+        let mut pull_blob_cache = self.load_pull_blob_cache();
+        self.download_missing_blobs(&blob_shas, &mut pull_blob_cache)?;
 
-                let mut hasher = Sha256::new();
-                hasher.update(&raw_data);
-                let dam_hash = format!("{:x}", hasher.finalize());
-
-                let dest_obj = Path::new(".dam/objects").join(&dam_hash);
-                if !dest_obj.exists() {
-                    let compressed_file = File::create(&dest_obj)?;
-                    let mut encoder = ZlibEncoder::new(compressed_file, Compression::default());
-                    encoder.write_all(&raw_data)?;
-                    encoder.finish()?;
-                }
-
+        let mut files = Vec::new();
+        for (path, blob_sha) in tree_entries {
+            if let Some(dam_hash) = pull_blob_cache.get(&blob_sha) {
                 files.push(FileEntry {
                     path,
-                    hash: dam_hash,
+                    hash: dam_hash.clone(),
                     is_dir: false,
                 });
             }
@@ -1362,5 +1792,105 @@ impl SyncProvider for GitHubSync {
         crate::commands::stream::save_meta(&meta);
 
         Ok(stream_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_git_tree_paths_across_platforms() {
+        assert_eq!(normalize_git_path("./src\\main.rs"), "src/main.rs");
+        assert_eq!(normalize_git_path(".\\./nested\\file.txt"), "nested/file.txt");
+        assert_eq!(normalize_git_path("/leading/slash.rs"), "leading/slash.rs");
+        assert_eq!(normalize_git_path("clean/path.toml"), "clean/path.toml");
+    }
+
+    #[test]
+    fn detects_empty_repository_conflict_status() {
+        assert!(is_empty_repo_status(reqwest::StatusCode::CONFLICT));
+        assert!(!is_empty_repo_status(reqwest::StatusCode::OK));
+        assert!(!is_empty_repo_status(reqwest::StatusCode::NOT_FOUND));
+    }
+
+    #[test]
+    fn extracts_tree_sha_directly_from_commit_list_entry() {
+        let entry = serde_json::json!({
+            "sha": "abc12345",
+            "commit": {
+                "message": "Initial seal\n\n[dam:seal_001]",
+                "tree": { "sha": "deadbeef1234567890" }
+            }
+        });
+        assert_eq!(extract_commit_tree_sha(&entry), Some("deadbeef1234567890"));
+        assert_eq!(extract_commit_tree_sha(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn deduplicates_upload_hashes_and_skips_cached_blobs() {
+        let files = vec![
+            FileEntry {
+                path: "a.txt".to_string(),
+                hash: "h1".to_string(),
+                is_dir: false,
+            },
+            FileEntry {
+                path: "copy_of_a.txt".to_string(),
+                hash: "h1".to_string(),
+                is_dir: false,
+            },
+            FileEntry {
+                path: "cached.txt".to_string(),
+                hash: "h_cached".to_string(),
+                is_dir: false,
+            },
+            FileEntry {
+                path: "./sub\\b.txt".to_string(),
+                hash: "h2".to_string(),
+                is_dir: false,
+            },
+        ];
+        let mut cache = HashMap::new();
+        cache.insert("h_cached".to_string(), "gh_sha_existing".to_string());
+
+        let targets = collect_unique_upload_hashes(&files, &cache);
+        assert_eq!(
+            targets,
+            vec![
+                ("h1".to_string(), "a.txt".to_string()),
+                ("h2".to_string(), "sub/b.txt".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn deduplicates_download_shas_and_reuses_local_objects() {
+        let tmp_dir = std::env::temp_dir().join(format!("dam_issue60_objs_{}", std::process::id()));
+        fs::create_dir_all(&tmp_dir).expect("create temp objects dir");
+        fs::write(tmp_dir.join("dam_hash_1"), b"cached-object").expect("write cached obj");
+
+        let mut pull_cache = HashMap::new();
+        pull_cache.insert("blob_cached_present".to_string(), "dam_hash_1".to_string());
+        pull_cache.insert("blob_cached_missing_disk".to_string(), "dam_hash_gone".to_string());
+
+        let shas = vec![
+            "blob_cached_present".to_string(),
+            "blob_new".to_string(),
+            "blob_new".to_string(),
+            "blob_cached_missing_disk".to_string(),
+            "".to_string(),
+        ];
+
+        let missing = collect_unique_download_shas(&shas, &pull_cache, &tmp_dir);
+        assert_eq!(
+            missing,
+            vec![
+                "blob_new".to_string(),
+                "blob_cached_missing_disk".to_string(),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
