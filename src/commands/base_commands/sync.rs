@@ -41,6 +41,30 @@ fn push_requires_force(remote_commits_missing_locally: usize, force: bool) -> bo
     remote_commits_missing_locally > 0 && !force
 }
 
+fn count_local_seal_chain(latest: Option<String>, seals_dir: &Path) -> usize {
+    let mut next = latest;
+    let mut seen = std::collections::HashSet::new();
+    let mut count = 0;
+
+    while let Some(id) = next {
+        if !seen.insert(id.clone()) {
+            break;
+        }
+        let seal_path = seals_dir.join(format!("{id}.json"));
+        let seal = fs::read_to_string(seal_path)
+            .ok()
+            .and_then(|content| serde_json::from_str::<crate::commands::seal::Seal>(&content).ok())
+            .filter(|seal| seal.id == id);
+        let Some(seal) = seal else {
+            break;
+        };
+        count += 1;
+        next = seal.parents.first().cloned();
+    }
+
+    count
+}
+
 fn with_spinner<R, F: FnOnce() -> R>(verbose: bool, message: &str, f: F) -> R {
     if verbose {
         println!("{}", message);
@@ -112,8 +136,6 @@ pub fn run(
         provider_name.to_uppercase()
     );
 
-    let provider = platforms::get_provider(&provider_name);
-
     let streams_to_sync = if let Some(ref s) = stream {
         let path = format!(".dam/streams/{}", s);
         if !Path::new(&path).exists() {
@@ -139,6 +161,21 @@ pub fn run(
         crate::commands::import::run(clone_source, false, None);
         return true;
     }
+
+    if action
+        .as_deref()
+        .is_some_and(|action| action.eq_ignore_ascii_case("push"))
+    {
+        for stream_name in &streams_to_sync {
+            let latest_seal = crate::commands::stream::get_or_create_meta(stream_name).latest_seal;
+            if count_local_seal_chain(latest_seal, Path::new(".dam/seals")) == 0 {
+                println!("❌ Cannot push stream '{}': it has no valid local seals. Create a seal first.", stream_name);
+                return false;
+            }
+        }
+    }
+
+    let provider = platforms::get_provider(&provider_name);
 
     for s in streams_to_sync {
         if s == "main" && !force && !diff_only {
@@ -391,12 +428,51 @@ fn apply_workspace_if_current(stream: &str, verbose: bool, force: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::push_requires_force;
+    use super::{count_local_seal_chain, push_requires_force};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_seals_dir() -> PathBuf {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("dam-sync-seals-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
 
     #[test]
     fn divergent_push_requires_explicit_force() {
         assert!(push_requires_force(1, false));
         assert!(!push_requires_force(0, false));
         assert!(!push_requires_force(5, true));
+    }
+
+    #[test]
+    fn empty_or_missing_local_seal_chain_counts_as_zero() {
+        let seals_dir = temp_seals_dir();
+        assert_eq!(count_local_seal_chain(None, &seals_dir), 0);
+        assert_eq!(count_local_seal_chain(Some("missing".to_string()), &seals_dir), 0);
+        fs::remove_dir_all(seals_dir).unwrap();
+    }
+
+    #[test]
+    fn local_seal_chain_counts_valid_seals_and_stops_at_invalid_parent() {
+        let seals_dir = temp_seals_dir();
+        fs::write(
+            seals_dir.join("latest.json"),
+            r#"{"id":"latest","message":"m","timestamp":"t","files":[],"stream":"main","parents":["older"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            seals_dir.join("older.json"),
+            r#"{"id":"older","message":"m","timestamp":"t","files":[],"stream":"main","parents":[]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(count_local_seal_chain(Some("latest".to_string()), &seals_dir), 2);
+        assert_eq!(count_local_seal_chain(Some("unknown".to_string()), &seals_dir), 0);
+        fs::remove_dir_all(seals_dir).unwrap();
     }
 }

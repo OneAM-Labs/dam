@@ -19,6 +19,11 @@ pub fn run(command: CredsCommands) {
                 let _ = crate::prompts::read_line(&mut input);
                 input.trim().to_string()
             };
+            let alias_name = alias_name.trim().to_string();
+            if alias_name.is_empty() {
+                println!("❌ Credential alias cannot be empty.");
+                return;
+            }
 
             let cred_type = if let Some(kind) = cred_type {
                 normalize_credential_type(&kind)

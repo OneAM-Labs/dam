@@ -243,6 +243,9 @@ fn save_vault_at(
 }
 
 pub fn save_credential(cred: Credential, use_vault: bool) -> Result<(), String> {
+    if cred.alias.trim().is_empty() {
+        return Err("Credential alias cannot be empty.".to_string());
+    }
     let use_vault = use_vault || !crate::prompts::can_prompt();
     if use_vault {
         let path = vault_path()?;
@@ -407,5 +410,18 @@ mod tests {
         );
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_empty_credential_alias_before_storage() {
+        let credential = Credential {
+            alias: "  \t".to_string(),
+            cred_type: "Generic".to_string(),
+            secret: "secret-value".to_string(),
+            extra: None,
+        };
+        let error = save_credential(credential, true)
+            .expect_err("whitespace-only credential alias must be rejected");
+        assert!(error.contains("alias cannot be empty"));
     }
 }
