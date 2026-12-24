@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "dam"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -577,6 +577,7 @@ dependencies = [
  "flate2",
  "glob",
  "keyring",
+ "libc",
  "pbkdf2 0.12.2",
  "rand",
  "reqwest",

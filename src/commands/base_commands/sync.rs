@@ -12,6 +12,35 @@ fn log_verbose(verbose: bool, message: &str) {
     }
 }
 
+fn server_mode_enabled() -> bool {
+    crate::prompts::env_enabled("DAM_SERVER_MODE")
+        || fs::read_to_string(".dam/config.toml")
+            .ok()
+            .and_then(|content| crate::commands::base_commands::settings::get_toml_val(&content, "server_mode"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+fn report_sync_error(operation: &str, stream: &str, error: &dyn std::fmt::Display) {
+    if server_mode_enabled() {
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "error",
+                "command": "sync",
+                "operation": operation,
+                "stream": stream,
+                "message": error.to_string(),
+            })
+        );
+    } else {
+        println!("❌ {} failed for '{}': {}", operation, stream, error);
+    }
+}
+
+fn push_requires_force(remote_commits_missing_locally: usize, force: bool) -> bool {
+    remote_commits_missing_locally > 0 && !force
+}
+
 fn with_spinner<R, F: FnOnce() -> R>(verbose: bool, message: &str, f: F) -> R {
     if verbose {
         println!("{}", message);
@@ -71,9 +100,12 @@ pub fn run(
     action: Option<String>,
     platform_arg: Option<String>,
     force: bool,
+    diff_only: bool,
     verbose: bool,
     clone_url: Option<String>,
-) {
+) -> bool {
+    let verbose = verbose || server_mode_enabled();
+    let mut succeeded = true;
     let provider_name = platform_arg.unwrap_or_else(|| "github".to_string());
     println!(
         "\n--- [DAM CLOUD SYNC: {}] ---",
@@ -89,7 +121,7 @@ pub fn run(
                 "❌ Error: Stream '{}' does not exist. Aborting synchronization.",
                 s
             );
-            return;
+            return false;
         }
         vec![s.clone()]
     } else {
@@ -105,46 +137,90 @@ pub fn run(
     if let Some(clone_source) = clone_url {
         println!("🔄 Clone-based sync requested. Importing URL/Repo: {}", clone_source);
         crate::commands::import::run(clone_source, false, None);
-        return;
+        return true;
     }
 
     for s in streams_to_sync {
-        if s == "main" && !force {
+        if s == "main" && !force && !diff_only {
             println!("\n⚠️  You are about to synchronize the main Stream.");
             println!(
                 "This is generally discouraged because it is intended to remain your stable development Stream."
             );
-            print!("Continue? (y/N): ");
-            io::stdout().flush().unwrap();
-            let mut choice = String::new();
-            io::stdin().read_line(&mut choice).unwrap();
-            if choice.trim().to_lowercase() != "y" {
+            if !crate::prompts::confirm("Continue? (y/N): ", false, false) {
                 println!("Skipping main stream.");
+                if server_mode_enabled() {
+                    succeeded = false;
+                }
                 continue;
             }
         }
 
         println!("\n🔄 Synchronizing Stream: {}", s);
 
+        if diff_only {
+            if let Err(error) = provider.show_diff(&s) {
+                report_sync_error("diff", &s, error.as_ref());
+                succeeded = false;
+            }
+            continue;
+        }
+
         if let Some(ref act) = action {
             match act.to_lowercase().as_str() {
                 "push" => {
-                    let result = with_progress(&format!("Pushing stream '{}'...", s), || provider.push(&s));
+                    if !force {
+                        match provider.check_diff(&s) {
+                            Ok((_, behind)) if push_requires_force(behind, force) => {
+                                if server_mode_enabled() {
+                                    println!("{}", serde_json::json!({
+                                        "type": "conflict",
+                                        "command": "sync",
+                                        "operation": "push",
+                                        "stream": s,
+                                        "remote_changes_missing_locally": behind,
+                                        "message": "Push refused to avoid overwriting remote history.",
+                                        "next": ["dam sync --diff", "dam sync --action pull", "dam sync --action push --force"]
+                                    }));
+                                } else {
+                                    println!("Remote history has {behind} change(s) not present locally. Push was not attempted.");
+                                    println!("Review with 'dam sync --diff'; use 'dam sync --action push --force' only if you intend to replace remote history.");
+                                }
+                                succeeded = false;
+                                continue;
+                            }
+                            Err(error) => {
+                                report_sync_error("pre-push check", &s, error.as_ref());
+                                succeeded = false;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let result = with_progress(&format!("Pushing stream '{}'...", s), || provider.push(&s, force));
                     if let Err(e) = result {
-                        println!("❌ Push failed for {}: {}", s, e);
+                        report_sync_error("push", &s, e.as_ref());
+                        succeeded = false;
                     }
                 }
                 "pull" => {
-                    let result = without_spinner(verbose, &format!("Pulling stream '{}'...", s), || provider.pull(&s));
+                    let previous = crate::commands::stream::get_or_create_meta(&s).latest_seal;
+                    let result = without_spinner(verbose, &format!("Pulling stream '{}'...", s), || provider.pull(&s, force));
                     if let Err(e) = result {
-                        println!("❌ Pull failed for {}: {}", s, e);
+                        report_sync_error("pull", &s, e.as_ref());
+                        succeeded = false;
                     } else {
-                        apply_workspace_if_current(&s, verbose);
-                        verify_sync_status(&*provider, &s, verbose);
+                        let current = crate::commands::stream::get_or_create_meta(&s).latest_seal;
+                        if current != previous || force {
+                            apply_workspace_if_current(&s, verbose, force);
+                            verify_sync_status(&*provider, &s, verbose);
+                        } else {
+                            println!("Remote history was downloaded; local active seal was preserved.");
+                        }
                     }
                 }
                 _ => {
                     println!("Error: Unknown action '{}'.", act);
+                    succeeded = false;
                 }
             }
             continue;
@@ -168,64 +244,80 @@ pub fn run(
                 }
 
                 if ahead > 0 && behind > 0 {
-                    println!("⚠️  CONFLICT DETECTED in '{}'", s);
-                    println!("  [1] Pull remote changes");
-                    println!("  [2] Force Push local state");
-                    print!("Choice [1/2/Skip]: ");
-                    io::stdout().flush().unwrap();
+                    println!("⚠️  DIVERGENT HISTORIES in '{}'", s);
+                    println!("  [1] Pull remote history (then choose which timeline stays active)");
+                    println!("  [2] Show file-level diff");
+                    println!("  [3] Skip (no changes to the active timeline)");
+                    print!("Choice [1/2/3]: ");
+                    let _ = io::stdout().flush();
                     let mut choice = String::new();
-                    io::stdin().read_line(&mut choice).unwrap();
+                    let _ = crate::prompts::read_line(&mut choice);
 
                     if choice.trim() == "1" {
-                        let result = without_spinner(verbose, &format!("Pulling stream '{}'...", s), || provider.pull(&s));
+                        let previous = crate::commands::stream::get_or_create_meta(&s).latest_seal;
+                        let result = without_spinner(verbose, &format!("Pulling stream '{}'...", s), || provider.pull(&s, force));
                         if let Err(e) = result {
-                            println!("❌ Pull failed: {}", e);
+                            report_sync_error("pull", &s, e.as_ref());
+                            succeeded = false;
                         } else {
-                            apply_workspace_if_current(&s, verbose);
-                            verify_sync_status(&*provider, &s, verbose);
+                            let current = crate::commands::stream::get_or_create_meta(&s).latest_seal;
+                            if current != previous || force {
+                                apply_workspace_if_current(&s, verbose, force);
+                                verify_sync_status(&*provider, &s, verbose);
+                            } else {
+                                println!("Remote history was downloaded; local active seal was preserved.");
+                            }
                         }
                     } else if choice.trim() == "2" {
-                        let result = with_progress(&format!("Pushing stream '{}'...", s), || provider.push(&s));
-                        if let Err(e) = result {
-                            println!("❌ Push failed: {}", e);
-                        } else {
-                            verify_sync_status(&*provider, &s, verbose);
+                        if let Err(error) = provider.show_diff(&s) {
+                            report_sync_error("diff", &s, error.as_ref());
+                            succeeded = false;
                         }
                     }
                 } else if ahead > 0 {
-                    print!("Push local seals for '{}'? (Y/n): ", s);
-                    io::stdout().flush().unwrap();
-                    let mut choice = String::new();
-                    io::stdin().read_line(&mut choice).unwrap();
-                    if choice.trim().to_lowercase() != "n" {
-                        let result = with_progress(&format!("Pushing stream '{}'...", s), || provider.push(&s));
+                    if crate::prompts::confirm(
+                        &format!("Push local seals for '{}'? (y/N): ", s),
+                        false,
+                        true,
+                    ) {
+                        let result = with_progress(&format!("Pushing stream '{}'...", s), || provider.push(&s, force));
                         if let Err(e) = result {
-                            println!("❌ Push failed: {}", e);
+                            report_sync_error("push", &s, e.as_ref());
+                            succeeded = false;
                         } else {
                             verify_sync_status(&*provider, &s, verbose);
                         }
                     }
                 } else if behind > 0 {
-                    print!("Pull latest changes for '{}'? (Y/n): ", s);
-                    io::stdout().flush().unwrap();
-                    let mut choice = String::new();
-                    io::stdin().read_line(&mut choice).unwrap();
-                    if choice.trim().to_lowercase() != "n" {
-                        let result = without_spinner(verbose, &format!("Pulling stream '{}'...", s), || provider.pull(&s));
+                    if crate::prompts::confirm(
+                        &format!("Pull latest changes for '{}'? (y/N): ", s),
+                        false,
+                        true,
+                    ) {
+                        let previous = crate::commands::stream::get_or_create_meta(&s).latest_seal;
+                        let result = without_spinner(verbose, &format!("Pulling stream '{}'...", s), || provider.pull(&s, force));
                         if let Err(e) = result {
-                            println!("❌ Pull failed: {}", e);
+                            report_sync_error("pull", &s, e.as_ref());
+                            succeeded = false;
                         } else {
-                            apply_workspace_if_current(&s, verbose);
-                            verify_sync_status(&*provider, &s, verbose);
+                            let current = crate::commands::stream::get_or_create_meta(&s).latest_seal;
+                            if current != previous || force {
+                                apply_workspace_if_current(&s, verbose, force);
+                                verify_sync_status(&*provider, &s, verbose);
+                            } else {
+                                println!("Remote history was downloaded; local active seal was preserved.");
+                            }
                         }
                     }
                 }
             }
             Err(e) => {
-                println!("❌ Failed to fetch diff for {}: {}", s, e);
+                report_sync_error("diff", &s, e.as_ref());
+                succeeded = false;
             }
         }
     }
+    succeeded
 }
 
 fn verify_sync_status(provider: &dyn platforms::SyncProvider, stream: &str, verbose: bool) {
@@ -266,7 +358,7 @@ fn verify_sync_status(provider: &dyn platforms::SyncProvider, stream: &str, verb
 }
 
 /// Helper function to automatically update workspace files on disk after pulling active stream
-fn apply_workspace_if_current(stream: &str, verbose: bool) {
+fn apply_workspace_if_current(stream: &str, verbose: bool, force: bool) {
     let current_stream = fs::read_to_string(".dam/CURRENT")
         .unwrap_or_else(|_| "main".to_string())
         .trim()
@@ -275,16 +367,12 @@ fn apply_workspace_if_current(stream: &str, verbose: bool) {
         let meta = crate::commands::stream::get_or_create_meta(stream);
         if let Some(ref latest) = meta.latest_seal {
             println!("📂 Pulled seal '{}' is available.", latest);
-            print!("Apply pulled seal to workspace files now? (Y/n): ");
-            io::stdout().flush().unwrap();
-            let mut input = String::new();
-            io::stdin().read_line(&mut input).unwrap();
-            if input.trim().is_empty() || input.trim().eq_ignore_ascii_case("y") {
+            if force || crate::prompts::confirm("Apply pulled seal to workspace files now? (y/N): ", false, false) {
                 println!(
                     "📂 Applying pulled seal '{}' to active workspace files...",
                     latest
                 );
-                crate::commands::apply::run(latest.clone(), false);
+                crate::commands::apply::run_with_result_force(latest.clone(), false, force);
             } else {
                 println!("Skipped applying pulled seal '{}'.", latest);
             }
@@ -294,14 +382,21 @@ fn apply_workspace_if_current(stream: &str, verbose: bool) {
             if let Ok((_ahead, behind)) = check_result {
                 if behind > 0 {
                     println!("\n⚠️  Detected that remote still has changes ({} commits behind).", behind);
-                    println!("This can happen if the remote was merged outside of DAM's commit format.");
-                    println!("Clearing local latest seal for stream '{}' to allow rebuild/resync.", stream);
-                    let mut meta = crate::commands::stream::get_or_create_meta(stream);
-                    meta.latest_seal = None;
-                    crate::commands::stream::save_meta(&meta);
-                    println!("Suggestion: Consider using a standard merge commit message that preserves DAM metadata, or recreate the stream history as needed.");
+                    println!("The local latest seal was preserved. Review with 'dam sync --diff'; only use --force if replacing one history with the other is intended.");
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::push_requires_force;
+
+    #[test]
+    fn divergent_push_requires_explicit_force() {
+        assert!(push_requires_force(1, false));
+        assert!(!push_requires_force(0, false));
+        assert!(!push_requires_force(5, true));
     }
 }

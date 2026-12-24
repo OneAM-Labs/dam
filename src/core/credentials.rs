@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
@@ -12,7 +12,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 const VAULT_PASSWORD_FILE_ENV: &str = "DAM_VAULT_PASSWORD_FILE";
 const VAULT_PASSWORD_ENV: &str = "DAM_VAULT_PASSWORD";
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Credential {
     pub alias: String,
     pub cred_type: String,
@@ -20,29 +20,39 @@ pub struct Credential {
     pub extra: Option<String>,
 }
 
-fn global_dir() -> PathBuf {
+fn global_dir() -> Result<PathBuf, String> {
     let home = env::var("HOME")
         .or_else(|_| env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
+        .map_err(|_| "Credential storage requires HOME or USERPROFILE to be set.".to_string())?;
+    if home.trim().is_empty() {
+        return Err("Credential storage requires a non-empty HOME or USERPROFILE.".into());
+    }
     let path = PathBuf::from(home).join(".damconfig");
-    fs::create_dir_all(&path).unwrap_or_default();
+    fs::create_dir_all(&path)
+        .map_err(|error| format!("Unable to create credential directory: {error}"))?;
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|error| format!("Unable to inspect credential directory: {error}"))?;
+    if !metadata.file_type().is_dir() {
+        return Err("Credential storage path must be a real directory, not a symlink or special file.".into());
+    }
     #[cfg(unix)]
     {
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("Unable to secure credential directory permissions: {error}"))?;
     }
-    path
+    Ok(path)
 }
 
-fn index_path() -> PathBuf {
-    global_dir().join("aliases.json")
+fn index_path() -> Result<PathBuf, String> {
+    Ok(global_dir()?.join("aliases.json"))
 }
 
-fn vault_path() -> PathBuf {
-    global_dir().join("vault.bin")
+fn vault_path() -> Result<PathBuf, String> {
+    Ok(global_dir()?.join("vault.bin"))
 }
 
 pub fn load_aliases() -> Vec<String> {
-    if let Ok(data) = fs::read_to_string(index_path()) {
+    if let Ok(data) = index_path().and_then(|path| fs::read_to_string(path).map_err(|e| e.to_string())) {
         serde_json::from_str(&data).unwrap_or_default()
     } else {
         Vec::new()
@@ -53,72 +63,83 @@ fn add_alias(alias: &str) {
     let mut aliases = load_aliases();
     if !aliases.contains(&alias.to_string()) {
         aliases.push(alias.to_string());
-        let _ = fs::write(
-            index_path(),
-            serde_json::to_string(&aliases).unwrap_or_default(),
-        );
+        if let Ok(path) = index_path() {
+            let _ = write_owner_only(&path, serde_json::to_string(&aliases).unwrap_or_default().as_bytes());
+        }
     }
 }
 
 fn remove_alias(alias: &str) {
     let mut aliases = load_aliases();
     aliases.retain(|a| a != alias);
-    let _ = fs::write(
-        index_path(),
-        serde_json::to_string(&aliases).unwrap_or_default(),
-    );
-}
-
-#[cfg(unix)]
-fn set_owner_only_file_permissions(path: &Path) -> Result<(), String> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())
-}
-
-#[cfg(not(unix))]
-fn set_owner_only_file_permissions(_path: &Path) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn check_password_file_permissions(path: &Path) -> Result<(), String> {
-    let mode = fs::metadata(path)
-        .map_err(|e| format!("Failed to inspect password file '{}': {}", path.display(), e))?
-        .permissions()
-        .mode();
-    if mode & 0o077 != 0 {
-        return Err(format!(
-            "Refusing to read vault password file '{}' with insecure permissions ({:04o}). Restrict it to owner-only access (e.g. `chmod 600 {}`).",
-            path.display(),
-            mode & 0o777,
-            path.display()
-        ));
+    if let Ok(path) = index_path() {
+        let _ = write_owner_only(&path, serde_json::to_string(&aliases).unwrap_or_default().as_bytes());
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_password_file_permissions(_path: &Path) -> Result<(), String> {
-    Ok(())
 }
 
 fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp_path = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         options.mode(0o600);
     }
-    let mut file = options.open(path).map_err(|e| e.to_string())?;
-    file.write_all(bytes).map_err(|e| e.to_string())?;
-    set_owner_only_file_permissions(path)?;
+    let mut file = options.open(&temp_path).map_err(|e| e.to_string())?;
+    if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error.to_string());
+    }
+    drop(file);
+    #[cfg(windows)]
+    if path.exists() {
+        fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error.to_string());
+    }
     Ok(())
 }
 
+fn read_owner_only(path: &Path) -> Result<Vec<u8>, String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options.open(path).map_err(|error| error.to_string())?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("Credential vault must be a regular file.".into());
+    }
+    if metadata.len() > 64 * 1024 * 1024 {
+        return Err("Credential vault exceeds the 64 MiB safety limit.".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.permissions().mode() & 0o077 != 0
+            || metadata.uid() != unsafe { libc::geteuid() }
+        {
+            return Err("Credential vault must be owned by this user with mode 0600.".into());
+        }
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    Ok(bytes)
+}
+
 fn read_password_file(path: &Path) -> Result<String, String> {
-    check_password_file_permissions(path)?;
-    let raw = fs::read_to_string(path)
+    let password = crate::prompts::read_secret_file(path)
         .map_err(|e| format!("Failed to read vault password file '{}': {}", path.display(), e))?;
-    let password = raw.trim_end_matches(['\r', '\n']).to_string();
     if password.trim().is_empty() {
         return Err(format!(
             "Vault password file '{}' is empty. Provide a non-empty master password.",
@@ -146,6 +167,12 @@ fn resolve_vault_password_from(
         if pwd.trim().is_empty() {
             return Err(format!(
                 "{} is set but blank. Provide a non-empty master password via {} (recommended).",
+                VAULT_PASSWORD_ENV, VAULT_PASSWORD_FILE_ENV
+            ));
+        }
+        if !is_tty {
+            return Err(format!(
+                "{} is disabled in headless mode because process environments can expose secrets. Set {} to an owner-only password file instead.",
                 VAULT_PASSWORD_ENV, VAULT_PASSWORD_FILE_ENV
             ));
         }
@@ -183,7 +210,7 @@ fn resolve_vault_password_from(
 fn resolve_vault_password(confirm_new: bool) -> Result<String, String> {
     let password_file = env::var(VAULT_PASSWORD_FILE_ENV).ok();
     let env_password = env::var(VAULT_PASSWORD_ENV).ok();
-    let is_tty = io::stdin().is_terminal();
+    let is_tty = crate::prompts::can_prompt();
     resolve_vault_password_from(
         password_file.as_deref(),
         env_password.as_deref(),
@@ -196,7 +223,7 @@ fn load_vault_at(path: &Path, password: &str) -> Result<HashMap<String, Credenti
     if !path.exists() {
         return Ok(HashMap::new());
     }
-    let data = fs::read(path).map_err(|e| e.to_string())?;
+    let data = read_owner_only(path)?;
     let json = decrypt(&data, password).map_err(|e| e.to_string())?;
     let map = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
     Ok(map)
@@ -216,8 +243,9 @@ fn save_vault_at(
 }
 
 pub fn save_credential(cred: Credential, use_vault: bool) -> Result<(), String> {
+    let use_vault = use_vault || !crate::prompts::can_prompt();
     if use_vault {
-        let path = vault_path();
+        let path = vault_path()?;
         let is_new_vault = !path.exists();
         let pwd = resolve_vault_password(is_new_vault)?;
         let mut map = load_vault_at(&path, &pwd)?;
@@ -235,8 +263,9 @@ pub fn save_credential(cred: Credential, use_vault: bool) -> Result<(), String> 
 }
 
 pub fn get_credential(alias: &str, use_vault: bool) -> Result<Credential, String> {
+    let use_vault = use_vault || !crate::prompts::can_prompt();
     if use_vault {
-        let path = vault_path();
+        let path = vault_path()?;
         if !path.exists() {
             return Err("Encrypted vault does not exist".to_string());
         }
@@ -253,8 +282,9 @@ pub fn get_credential(alias: &str, use_vault: bool) -> Result<Credential, String
 }
 
 pub fn delete_credential(alias: &str, use_vault: bool) -> Result<(), String> {
+    let use_vault = use_vault || !crate::prompts::can_prompt();
     if use_vault {
-        let path = vault_path();
+        let path = vault_path()?;
         if !path.exists() {
             return Err("Encrypted vault does not exist".to_string());
         }
@@ -321,10 +351,17 @@ mod tests {
     }
 
     #[test]
-    fn allows_legacy_env_password_for_backwards_compatibility() {
-        let resolved = resolve_vault_password_from(None, Some("legacy-secret"), false, false)
+    fn allows_legacy_env_password_only_interactively() {
+        let resolved = resolve_vault_password_from(None, Some("legacy-secret"), true, false)
             .expect("non-empty legacy env password should still work");
         assert_eq!(resolved, "legacy-secret");
+    }
+
+    #[test]
+    fn rejects_env_master_password_headlessly() {
+        let error = resolve_vault_password_from(None, Some("legacy-secret"), false, false)
+            .expect_err("headless mode should require the protected password file");
+        assert!(error.contains(VAULT_PASSWORD_FILE_ENV));
     }
 
     #[cfg(unix)]

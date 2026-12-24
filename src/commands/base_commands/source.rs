@@ -72,23 +72,23 @@ pub fn run(name: Option<String>, upgrade: bool, profile: Option<String>) {
             if legacy_json.exists() || legacy_raw.exists() {
                 println!("\n   [Legacy Credentials Detected]");
                 println!("   DAM v0.5.0 introduces a secure, centralized Credential Manager.");
-                print!("   Would you like to migrate your old project credentials now? (Y/n): ");
-                io::stdout().flush().unwrap();
-                let mut mig_choice = String::new();
-                io::stdin().read_line(&mut mig_choice).unwrap();
-
-                if mig_choice.trim().to_lowercase() != "n" {
+                if crate::prompts::confirm(
+                    "   Would you like to migrate your old project credentials now? (y/N): ",
+                    false,
+                    true,
+                ) {
                     print!("   Enter an alias for this credential [Default: github_legacy]: ");
                     io::stdout().flush().unwrap();
                     let mut alias = String::new();
-                    io::stdin().read_line(&mut alias).unwrap();
+                    let _ = crate::prompts::read_line(&mut alias);
                     let alias = if alias.trim().is_empty() { "github_legacy".to_string() } else { alias.trim().to_string() };
 
                     print!("   Store in local Encrypted Vault instead of OS Keychain? (y/N): ");
                     io::stdout().flush().unwrap();
                     let mut vault_choice = String::new();
-                    io::stdin().read_line(&mut vault_choice).unwrap();
-                    let use_vault = vault_choice.trim().eq_ignore_ascii_case("y");
+                    let _ = crate::prompts::read_line(&mut vault_choice);
+                    let use_vault = !crate::prompts::can_prompt()
+                        || vault_choice.trim().eq_ignore_ascii_case("y");
 
                     let mut cred_type = "ClassicToken".to_string();
                     let mut secret = String::new();
@@ -150,10 +150,15 @@ pub fn run(name: Option<String>, upgrade: bool, profile: Option<String>) {
             println!("-> Applying v0.5.6 overwrite-check configuration defaults...");
             if !config_content.contains("disable_overwrite_check") {
                 config_content.push_str("disable_overwrite_check = false\n");
+                config_content.push_str("server_mode = false\n");
             }
             if !config_content.contains("overwrite_check_exclude") {
                 config_content.push_str("overwrite_check_exclude = []\n");
             }
+        }
+
+        if !config_content.contains("time_display") {
+            config_content.push_str("time_display = \"local\"\n");
         }
 
         // --- END MIGRATIONS ---
@@ -214,7 +219,7 @@ pub fn run(name: Option<String>, upgrade: bool, profile: Option<String>) {
         io::stdout().flush().unwrap();
 
         let mut input = String::new();
-        io::stdin().read_line(&mut input).unwrap();
+        let _ = crate::prompts::read_line(&mut input);
 
         if !input.trim().eq_ignore_ascii_case("y") {
             println!("Source initialization aborted.");
@@ -235,7 +240,7 @@ pub fn run(name: Option<String>, upgrade: bool, profile: Option<String>) {
             print!("1. Project name [Default: '{}']: ", default_project_name);
             io::stdout().flush().unwrap();
             let mut input = String::new();
-            io::stdin().read_line(&mut input).unwrap();
+            let _ = crate::prompts::read_line(&mut input);
             let trimmed = input.trim();
             if trimmed.is_empty() { default_project_name } else { trimmed.to_string() }
         }
@@ -248,20 +253,20 @@ pub fn run(name: Option<String>, upgrade: bool, profile: Option<String>) {
     print!("   Choose [p/i/n] [Default: n]: ");
     io::stdout().flush().unwrap();
     let mut priority_input = String::new();
-    io::stdin().read_line(&mut priority_input).unwrap();
+    let _ = crate::prompts::read_line(&mut priority_input);
     let pref = priority_input.trim().to_lowercase();
     let (p_override, i_override) = if pref == "p" { (true, false) } else if pref == "i" { (false, true) } else { (false, false) };
 
     print!("3. Suppress parent nested directory warnings? (y/N) [Default: N]: ");
     io::stdout().flush().unwrap();
     let mut warning_input = String::new();
-    io::stdin().read_line(&mut warning_input).unwrap();
+    let _ = crate::prompts::read_line(&mut warning_input);
     let suppress_warning = warning_input.trim().eq_ignore_ascii_case("y");
 
     print!("4. Enforce password protection on project exports? (y/N) [Default: N]: ");
     io::stdout().flush().unwrap();
     let mut pwd_input = String::new();
-    io::stdin().read_line(&mut pwd_input).unwrap();
+    let _ = crate::prompts::read_line(&mut pwd_input);
     let enforce_pwd = pwd_input.trim().eq_ignore_ascii_case("y");
 
     // NEW PROJECT FEATURE SETUP
@@ -269,13 +274,13 @@ pub fn run(name: Option<String>, upgrade: bool, profile: Option<String>) {
     print!("5. Initialize Advanced Project Profiles (dam.toml)? (Y/n): ");
     io::stdout().flush().unwrap();
     let mut toml_input = String::new();
-    io::stdin().read_line(&mut toml_input).unwrap();
+    let _ = crate::prompts::read_line(&mut toml_input);
     
     if !toml_input.trim().eq_ignore_ascii_case("n") {
         print!("   Which provider matches your project? (flutter/firebase/python/custom) [Default: custom]: ");
         io::stdout().flush().unwrap();
         let mut prov_input = String::new();
-        io::stdin().read_line(&mut prov_input).unwrap();
+        let _ = crate::prompts::read_line(&mut prov_input);
         let prov_str = prov_input.trim();
         let prov_str = if prov_str.is_empty() { "custom" } else { prov_str };
         
@@ -301,6 +306,8 @@ purities_overrides_impurities = {}
 impurities_overrides_purities = {}
 enforce_password_on_project_import = {}
 disable_overwrite_check = false
+server_mode = false
+time_display = "local"
 overwrite_check_exclude = []
 "#,
         CURRENT_VERSION, project_name, suppress_warning, p_override, i_override, enforce_pwd

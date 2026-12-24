@@ -10,6 +10,14 @@ use clap::{Parser, Subcommand};
     after_help = "Run `dam <COMMAND> --help` for detailed information on a specific command."
 )]
 pub struct Cli {
+    /// Never prompt; use conservative defaults and fail when a required value is missing.
+    #[arg(long, global = true)]
+    pub no_input: bool,
+
+    /// Automatically approve explicitly safe confirmations (never destructive actions).
+    #[arg(long, global = true)]
+    pub yes: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -206,6 +214,26 @@ pub enum Commands {
         /// Apply the latest seal across all streams.
         #[arg(long)]
         latest_global: bool,
+
+        /// Apply the seal referenced by a named release.
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["latest_release", "stable", "latest_stable"])]
+        release: Option<String>,
+
+        /// Apply the seal referenced by the latest release.
+        #[arg(long, conflicts_with_all = ["release", "stable", "latest_stable"])]
+        latest_release: bool,
+
+        /// Apply the seal referenced by a named stable version.
+        #[arg(long, value_name = "VERSION", conflicts_with_all = ["latest_stable", "release", "latest_release"])]
+        stable: Option<String>,
+
+        /// Apply the latest stable version for the selected stream (defaults to current stream).
+        #[arg(long, conflicts_with_all = ["stable", "release", "latest_release"])]
+        latest_stable: bool,
+
+        /// Select the stream when resolving --stable or --latest-stable.
+        #[arg(long, value_name = "STREAM")]
+        stream: Option<String>,
     },
 
     /// Merge another stream's seals into the current active stream.
@@ -293,9 +321,13 @@ pub enum Commands {
         #[arg(long, short)]
         platform: Option<String>,
 
-        /// Force synchronization of the main stream without confirmation.
+        /// Force a non-fast-forward push or select/apply remote history on pull; also skips the main-stream warning.
         #[arg(long, short)]
         force: bool,
+
+        /// Show a file-level local/remote diff and do not modify either side.
+        #[arg(long)]
+        diff: bool,
 
         /// Show detailed sync actions and error details.
         #[arg(long)]
@@ -445,6 +477,12 @@ pub enum CredsCommands {
         /// Force saving the credential in the encrypted local vault instead of the OS keychain
         #[arg(long)]
         vault: bool,
+        /// Credential kind: fine-grained, classic, ssh-key, or generic.
+        #[arg(long = "type")]
+        cred_type: Option<String>,
+        /// Read a token/secret from an owner-only file for non-interactive use.
+        #[arg(long, value_name = "FILE")]
+        secret_file: Option<String>,
     },
     /// List all known credential aliases
     List {

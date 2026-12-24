@@ -18,10 +18,13 @@ pub trait SyncProvider {
     fn check_diff(&self, stream: &str) -> Result<(usize, usize), Box<dyn Error>>;
 
     /// Pushes the latest local seals of the specific stream to the platform.
-    fn push(&self, stream: &str) -> Result<(), Box<dyn Error>>;
+    fn push(&self, stream: &str, force: bool) -> Result<(), Box<dyn Error>>;
 
     /// Pulls the latest remote changes of the specific stream and maps them into local `.dam/objects`.
-    fn pull(&self, stream: &str) -> Result<(), Box<dyn Error>>;
+    fn pull(&self, stream: &str, force: bool) -> Result<(), Box<dyn Error>>;
+
+    /// Shows a concise file-level comparison between the selected local stream and remote branch.
+    fn show_diff(&self, stream: &str) -> Result<(), Box<dyn Error>>;
     /// Syncs a release object to the remote platform.
     fn sync_release(
         &self,

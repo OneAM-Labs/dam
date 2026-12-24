@@ -39,7 +39,7 @@ fn resolve_unique_release_name(base: &str) -> String {
     io::stdout().flush().unwrap();
 
     let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
+    let _ = crate::prompts::read_line(&mut input);
     let candidate = input.trim();
 
     if !candidate.is_empty() {
@@ -64,6 +64,26 @@ fn read_latest_release_pointer() -> Option<String> {
         }
     }
     None
+}
+
+/// Resolve a named or latest release to the seal containing its snapshot.
+pub fn resolve_release_seal(name: Option<&str>, latest: bool) -> Result<String, String> {
+    let release_name = match (name, latest) {
+        (Some(name), false) => name.to_string(),
+        (None, true) => read_latest_release_pointer()
+            .ok_or_else(|| "No latest release pointer is configured.".to_string())?,
+        _ => return Err("Choose one release name or --latest-release.".to_string()),
+    };
+
+    let path = release_path(&release_name);
+    let content = fs::read_to_string(&path)
+        .map_err(|_| format!("Release '{}' was not found.", release_name))?;
+    let release: Release = serde_json::from_str(&content)
+        .map_err(|_| format!("Release '{}' has invalid metadata.", release_name))?;
+    if release.seal_id.trim().is_empty() {
+        return Err(format!("Release '{}' does not reference a seal.", release_name));
+    }
+    Ok(release.seal_id)
 }
 
 pub fn run(command: Option<ReleasesCommands>) {
@@ -201,7 +221,7 @@ fn list_releases() {
     println!("\n📦 Available Releases:");
     println!("─────────────────────────────────────");
     for (idx, release) in releases.iter().enumerate() {
-        println!("{} release: {} ({})", idx + 1, release.name, release.created_at);
+        println!("{} release: {} ({})", idx + 1, release.name, crate::commands::base_commands::settings::format_timestamp(&release.created_at));
         if let Some(desc) = &release.description {
             println!("   └─ {}", desc);
         }
@@ -226,7 +246,7 @@ fn inspect_release(name: &str) {
             println!("Version      : {}", release.version);
             println!("Stream       : {}", release.stream);
             println!("Seal ID      : {}", release.seal_id);
-            println!("Created At   : {}", release.created_at);
+            println!("Created At   : {}", crate::commands::base_commands::settings::format_timestamp(&release.created_at));
             if let Some(desc) = &release.description {
                 println!("Description  : {}", desc);
             }
@@ -247,12 +267,11 @@ fn delete_release(name: &str) {
         return;
     }
 
-    print!("⚠️  Are you sure you want to delete release '{}'? (y/N): ", name);
-    io::stdout().flush().unwrap();
-    let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
-
-    if !input.trim().eq_ignore_ascii_case("y") {
+    if !crate::prompts::confirm(
+        &format!("⚠️  Are you sure you want to delete release '{}'? (y/N): ", name),
+        false,
+        false,
+    ) {
         println!("Aborted.");
         return;
     }
@@ -268,7 +287,7 @@ pub fn sync_releases(
     release_name: Option<String>,
     action: Option<String>,
     platform_arg: Option<String>,
-    _force: bool,
+    force: bool,
 ) {
     let provider_name = platform_arg.unwrap_or_else(|| "github".to_string());
     println!("\n--- [DAM RELEASE SYNC: {}] ---", provider_name.to_uppercase());
@@ -329,7 +348,7 @@ pub fn sync_releases(
                             println!("  ⚠️  Stream '{}' is {} commit(s) behind remote.", release.stream, behind);
                             if action.is_none() || action.as_ref().map_or(false, |a| a == "pull") {
                                 println!("  📥 Pulling remote changes for stream '{}'...", release.stream);
-                                if let Err(e) = provider.pull(&release.stream) {
+                                if let Err(e) = provider.pull(&release.stream, force) {
                                     println!("  ❌ Failed to pull: {}. Skipping release sync.", e);
                                     continue;
                                 }

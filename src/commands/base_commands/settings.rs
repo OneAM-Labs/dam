@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+use chrono::{DateTime, Local, Utc};
 
 const CONFIG_PATH: &str = ".dam/config.toml";
 
@@ -38,6 +39,8 @@ fn display_all_settings(content: &str) {
     println!("github_cred_alias                  = \"{}\"", get_toml_val(content, "github_cred_alias").unwrap_or_default());
     println!("disable_overwrite_check            = {}", get_toml_val(content, "disable_overwrite_check").unwrap_or_else(|| "false".to_string()));
     println!("overwrite_check_exclude            = {}", get_toml_val(content, "overwrite_check_exclude").unwrap_or_default());
+    println!("server_mode                        = {}", get_toml_val(content, "server_mode").unwrap_or_else(|| "false".to_string()));
+    println!("time_display                       = {}", get_toml_val(content, "time_display").unwrap_or_else(|| "local".to_string()));
     println!("\n* Tip: To edit a setting, run: ");
     println!("  dam settings <key> <value>  OR  dam settings --interactive\n");
 }
@@ -108,6 +111,33 @@ pub fn set_toml_val(content: &str, key: &str, new_value: &str, is_string: bool) 
     lines.join("\n") + "\n"
 }
 
+/// Format stored RFC3339 timestamps for display using this reservoir's preference.
+/// Timestamps remain UTC in metadata; only their presentation is converted.
+pub fn format_timestamp(timestamp: &str) -> String {
+    let mode = fs::read_to_string(CONFIG_PATH)
+        .ok()
+        .and_then(|content| get_toml_val(&content, "time_display"))
+        .unwrap_or_else(|| "local".to_string());
+    format_timestamp_in_mode(timestamp, &mode)
+}
+
+fn format_timestamp_in_mode(timestamp: &str, mode: &str) -> String {
+    let Ok(parsed) = DateTime::parse_from_rfc3339(timestamp) else {
+        return timestamp.to_string();
+    };
+    if mode.eq_ignore_ascii_case("utc") {
+        parsed
+            .with_timezone(&Utc)
+            .format("%Y-%m-%d %H:%M:%S UTC")
+            .to_string()
+    } else {
+        parsed
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S %:z (%Z)")
+            .to_string()
+    }
+}
+
 fn update_single_setting(content: &str, key: &str, value: &str) {
     let normalized_key = key.trim().to_lowercase().replace("reservoir.", "");
     
@@ -121,6 +151,8 @@ fn update_single_setting(content: &str, key: &str, value: &str) {
         "github_cred_alias" | "cred_alias" => ("github_cred_alias", true),
         "disable_overwrite_check" => ("disable_overwrite_check", false),
         "overwrite_check_exclude" => ("overwrite_check_exclude", true),
+        "server_mode" | "server" => ("server_mode", false),
+        "time_display" | "timezone" | "time_zone" => ("time_display", true),
         _ => {
             println!("Error: Unsupported setting key '{}'.", key);
             return;
@@ -129,6 +161,11 @@ fn update_single_setting(content: &str, key: &str, value: &str) {
 
     if !is_string && value != "true" && value != "false" {
         println!("Error: Value must be 'true' or 'false'. Received '{}'.", value);
+        return;
+    }
+
+    if clean_key == "time_display" && !matches!(value.to_ascii_lowercase().as_str(), "local" | "utc") {
+        println!("Error: time_display must be 'local' or 'utc'.");
         return;
     }
 
@@ -158,6 +195,8 @@ fn read_single_setting(content: &str, key: &str) {
         "github_cred_alias" | "cred_alias" => "github_cred_alias",
         "disable_overwrite_check" => "disable_overwrite_check",
         "overwrite_check_exclude" => "overwrite_check_exclude",
+        "server_mode" | "server" => "server_mode",
+        "time_display" | "timezone" | "time_zone" => "time_display",
         _ => {
             println!("Error: Unsupported setting key '{}'.", key);
             return;
@@ -182,6 +221,8 @@ fn interactive_menu(mut content: String) {
         let current_alias = get_toml_val(&content, "github_cred_alias").unwrap_or_else(|| "".to_string());
         let current_overwrite_disabled = get_toml_val(&content, "disable_overwrite_check").unwrap_or_else(|| "false".to_string());
         let current_overwrite_exclude = get_toml_val(&content, "overwrite_check_exclude").unwrap_or_else(|| "".to_string());
+        let current_server_mode = get_toml_val(&content, "server_mode").unwrap_or_else(|| "false".to_string());
+        let current_time_display = get_toml_val(&content, "time_display").unwrap_or_else(|| "local".to_string());
 
         println!("\n=======================================================");
         println!("             DAM CONFIGURATION DASHBOARD               ");
@@ -195,20 +236,22 @@ fn interactive_menu(mut content: String) {
         println!(" 7. GitHub Credential Alias          : {}", if current_alias.is_empty() { "[Not Configured]" } else { &current_alias });
         println!(" 8. Disable Overwrite Hash Check     : {}", current_overwrite_disabled);
         println!(" 9. Overwrite Check Exclude Paths    : {}", if current_overwrite_exclude.is_empty() { "[None]" } else { &current_overwrite_exclude });
-        println!("10. Save and Exit");
+        println!("10. Server Automation Mode         : {}", current_server_mode);
+        println!("11. Timestamp Display (local/utc)   : {}", current_time_display);
+        println!("12. Save and Exit");
         println!("=======================================================");
-        print!("Choose option (1-10): ");
+        print!("Choose option (1-12): ");
         io::stdout().flush().unwrap();
 
         let mut choice = String::new();
-        io::stdin().read_line(&mut choice).unwrap();
+        let _ = crate::prompts::read_line(&mut choice);
 
         match choice.trim() {
             "1" => {
                 print!("Enter new project/reservoir name: ");
                 io::stdout().flush().unwrap();
                 let mut next_name = String::new();
-                io::stdin().read_line(&mut next_name).unwrap();
+                let _ = crate::prompts::read_line(&mut next_name);
                 let trimmed = next_name.trim();
                 if !trimmed.is_empty() {
                     content = set_toml_val(&content, "name", trimmed, true);
@@ -244,7 +287,7 @@ fn interactive_menu(mut content: String) {
                 print!("Enter GitHub Target Repository (e.g., owner/repo_name): ");
                 io::stdout().flush().unwrap();
                 let mut next_repo = String::new();
-                io::stdin().read_line(&mut next_repo).unwrap();
+                let _ = crate::prompts::read_line(&mut next_repo);
                 let trimmed = next_repo.trim();
                 if !trimmed.is_empty() {
                     content = set_toml_val(&content, "github_repo", trimmed, true);
@@ -255,7 +298,7 @@ fn interactive_menu(mut content: String) {
                 print!("Enter GitHub Credential Alias (or press Enter to reset to defaults): ");
                 io::stdout().flush().unwrap();
                 let mut next_alias = String::new();
-                io::stdin().read_line(&mut next_alias).unwrap();
+                let _ = crate::prompts::read_line(&mut next_alias);
                 let trimmed = next_alias.trim();
                 content = set_toml_val(&content, "github_cred_alias", trimmed, true);
                 if trimmed.is_empty() {
@@ -273,7 +316,7 @@ fn interactive_menu(mut content: String) {
                 print!("Enter comma-separated paths to always skip the overwrite check for (or press Enter to clear): ");
                 io::stdout().flush().unwrap();
                 let mut next_exclude = String::new();
-                io::stdin().read_line(&mut next_exclude).unwrap();
+                let _ = crate::prompts::read_line(&mut next_exclude);
                 let trimmed = next_exclude.trim();
                 content = set_toml_val(&content, "overwrite_check_exclude", trimmed, true);
                 if trimmed.is_empty() {
@@ -282,7 +325,24 @@ fn interactive_menu(mut content: String) {
                     println!("Overwrite check exclude paths set to: {}", trimmed);
                 }
             }
-            "10" | "" => {
+            "10" => {
+                let next_val = if current_server_mode == "true" { "false" } else { "true" };
+                content = set_toml_val(&content, "server_mode", next_val, false);
+                println!("Server automation mode is now {}. When enabled, DAM never prompts; unsafe sync operations require --force.", next_val);
+            }
+            "11" => {
+                println!("Choose timestamp display: [l]ocal (default) or [u]tc");
+                print!("Time display [local/utc]: ");
+                io::stdout().flush().unwrap();
+                let mut next_mode = String::new();
+                let _ = crate::prompts::read_line(&mut next_mode);
+                match next_mode.trim().to_ascii_lowercase().as_str() {
+                    "l" | "local" => content = set_toml_val(&content, "time_display", "local", true),
+                    "u" | "utc" => content = set_toml_val(&content, "time_display", "utc", true),
+                    _ => println!("No change; enter 'local' or 'utc'."),
+                }
+            }
+            "12" | "" => {
                 fs::write(CONFIG_PATH, &content).unwrap();
                 println!("Changes successfully committed to config.toml!");
                 break;
@@ -291,5 +351,28 @@ fn interactive_menu(mut content: String) {
                 println!("Invalid selection. Please try again.");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_timestamp_in_mode, get_toml_val, set_toml_val};
+
+    #[test]
+    fn timestamp_display_defaults_to_local_and_supports_utc() {
+        let timestamp = "2026-12-24T12:34:56+02:00";
+        assert_eq!(
+            format_timestamp_in_mode(timestamp, "utc"),
+            "2026-12-24 10:34:56 UTC"
+        );
+        let local = format_timestamp_in_mode(timestamp, "local");
+        assert!(local.contains("2026-12-24"));
+        assert!(local.contains("("));
+    }
+
+    #[test]
+    fn time_display_setting_is_stored_as_a_string() {
+        let config = set_toml_val("[reservoir]\n", "time_display", "utc", true);
+        assert_eq!(get_toml_val(&config, "time_display").as_deref(), Some("utc"));
     }
 }

@@ -62,7 +62,7 @@ fn prompt_user(prompt: &str, default: &str) -> String {
     print!("{} [{}]: ", prompt, default);
     io::stdout().flush().unwrap();
     let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
+    let _ = crate::prompts::read_line(&mut input);
     let trimmed = input.trim();
     if trimmed.is_empty() {
         default.to_string()
@@ -250,12 +250,11 @@ pub fn run(command: Option<StreamCommands>) {
             }
             
             if !associated_seals.is_empty() {
-                print!("\n⚠️  Stream '{}' has {} associated seals.\nDeleting this stream will also permanently delete its history.\nAre you sure you want to proceed? (y/N): ", name, associated_seals.len());
-                io::stdout().flush().unwrap();
-                let mut input = String::new();
-                io::stdin().read_line(&mut input).unwrap();
-                
-                if input.trim().eq_ignore_ascii_case("y") {
+                if crate::prompts::confirm(
+                    &format!("\n⚠️  Stream '{}' has {} associated seals.\nDeleting this stream will also permanently delete its history.\nAre you sure you want to proceed? (y/N): ", name, associated_seals.len()),
+                    false,
+                    false,
+                ) {
                     let mut deleted_count = 0;
                     for seal_path in associated_seals {
                         if fs::remove_file(&seal_path).is_ok() {
@@ -268,11 +267,11 @@ pub fn run(command: Option<StreamCommands>) {
                     return;
                 }
             } else {
-                print!("Are you sure you want to delete stream '{}'? (y/N): ", name);
-                io::stdout().flush().unwrap();
-                let mut input = String::new();
-                io::stdin().read_line(&mut input).unwrap();
-                if !input.trim().eq_ignore_ascii_case("y") {
+                if !crate::prompts::confirm(
+                    &format!("Are you sure you want to delete stream '{}'? (y/N): ", name),
+                    false,
+                    false,
+                ) {
                     println!("Aborting.");
                     return;
                 }

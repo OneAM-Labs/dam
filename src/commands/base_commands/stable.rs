@@ -37,7 +37,7 @@ fn resolve_unique_version_name(base: &str, kind: &str) -> String {
     io::stdout().flush().unwrap();
 
     let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
+    let _ = crate::prompts::read_line(&mut input);
     let candidate = input.trim();
 
     if !candidate.is_empty() {
@@ -63,6 +63,43 @@ fn read_latest_stable_pointer(stream: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Resolve a named or latest stable assignment to its referenced seal.
+pub fn resolve_stable_seal(
+    version: Option<&str>,
+    latest: bool,
+    stream: Option<&str>,
+) -> Result<String, String> {
+    let active_stream = stream
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            fs::read_to_string(".dam/CURRENT")
+                .unwrap_or_else(|_| "main".to_string())
+                .trim()
+                .to_string()
+        });
+    let version_name = match (version, latest) {
+        (Some(version), false) => version.to_string(),
+        (None, true) => read_latest_stable_pointer(&active_stream)
+            .ok_or_else(|| format!("No latest stable version is set for stream '{}'.", active_stream))?,
+        _ => return Err("Choose one stable version or --latest-stable.".to_string()),
+    };
+
+    let content = fs::read_to_string(stable_path(&version_name))
+        .map_err(|_| format!("Stable version '{}' was not found.", version_name))?;
+    let stable: StableVersion = serde_json::from_str(&content)
+        .map_err(|_| format!("Stable version '{}' has invalid metadata.", version_name))?;
+    if stable.stream != active_stream {
+        return Err(format!(
+            "Stable version '{}' belongs to stream '{}', not '{}'.",
+            version_name, stable.stream, active_stream
+        ));
+    }
+    if stable.seal_id.trim().is_empty() {
+        return Err(format!("Stable version '{}' does not reference a seal.", version_name));
+    }
+    Ok(stable.seal_id)
 }
 
 pub fn run(command: Option<StableCommands>) {
@@ -185,7 +222,7 @@ fn list_stable() {
     println!("\n📌 Stable Stream Versions:");
     println!("─────────────────────────────────────");
     for stable in stable_versions {
-        println!("{} -> {} ({}) - {}", stable.version, stable.stream, stable.created_at, stable.seal_id);
+        println!("{} -> {} ({}) - {}", stable.version, stable.stream, crate::commands::base_commands::settings::format_timestamp(&stable.created_at), stable.seal_id);
         if let Some(desc) = stable.description {
             println!("   └─ {}", desc);
         }
@@ -253,7 +290,7 @@ fn inspect_stable(version: &str) {
             println!("─────────────────────────────────────");
             println!("Stream      : {}", stable.stream);
             println!("Seal ID     : {}", stable.seal_id);
-            println!("Created At  : {}", stable.created_at);
+            println!("Created At  : {}", crate::commands::base_commands::settings::format_timestamp(&stable.created_at));
             if let Some(desc) = stable.description {
                 println!("Description : {}", desc);
             }
@@ -271,12 +308,11 @@ fn remove_stable(version: &str) {
         return;
     }
 
-    print!("⚠️  Are you sure you want to remove stable version '{}' ? (y/N): ", version);
-    io::stdout().flush().unwrap();
-    let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
-
-    if !input.trim().eq_ignore_ascii_case("y") {
+    if !crate::prompts::confirm(
+        &format!("⚠️  Are you sure you want to remove stable version '{}' ? (y/N): ", version),
+        false,
+        false,
+    ) {
         println!("Aborted.");
         return;
     }

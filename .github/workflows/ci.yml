@@ -4,24 +4,40 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-    
-    
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
-      # fail fast ensures that one os build failing doesnt stop the other OS builds
-      fail-fast: false 
-      
-      # target OSes 
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-
-    # runs on must be after matrix is defined to use it
-    runs-on: ${{ matrix.os }}
-        
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --verbose
-      - run: cargo test --verbose
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+      - name: Run unit and CLI integration tests
+        run: cargo test --locked --all-targets
+
+  quality:
+    name: Local pipeline and quality checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust components
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+      - name: Run local CI pipeline
+        run: bash scripts/ci.sh

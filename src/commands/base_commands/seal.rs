@@ -154,7 +154,7 @@ pub fn list_seals(n: usize) {
         let path = format!(".dam/seals/{}.json", seal_id);
         if let Ok(content) = fs::read_to_string(&path) {
             if let Ok(seal) = serde_json::from_str::<Seal>(&content) {
-                let time = seal.timestamp.replace("T", " ").split('+').next().unwrap_or(&seal.timestamp).to_string();
+                let time = crate::commands::base_commands::settings::format_timestamp(&seal.timestamp);
                 let parent_info = if seal.parents.is_empty() {
                     "root".to_string()
                 } else {

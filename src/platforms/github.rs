@@ -39,12 +39,256 @@ fn is_empty_repo_status(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::CONFLICT
 }
 
+fn is_retryable_post_status(
+    status: reqwest::StatusCode,
+    hard_rate_limit: bool,
+    retry_after: Option<u64>,
+    body: &str,
+) -> bool {
+    !hard_rate_limit
+        && (status == reqwest::StatusCode::CONFLICT
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || status.is_server_error()
+            || (status == reqwest::StatusCode::FORBIDDEN
+                && (retry_after.is_some() || body.to_lowercase().contains("rate limit"))))
+}
+
+fn has_scope(scopes: &str, wanted: &str) -> bool {
+    scopes.split(',').any(|scope| scope.trim() == wanted)
+}
+
+/// What GitHub told us about a failed request. Headers are absent for some token types.
+#[derive(Default)]
+struct FailureInfo<'a> {
+    status: u16,
+    path: &'a str,
+    body: &'a str,
+    /// X-OAuth-Scopes: sent for classic and OAuth tokens only.
+    scopes: Option<&'a str>,
+    /// X-Accepted-GitHub-Permissions: what the endpoint needs, not what the token has.
+    needed: Option<&'a str>,
+    sso: Option<&'a str>,
+    rate_remaining: Option<&'a str>,
+}
+
+/// Turns a GitHub error into a likely cause and fix. Returns None when there is nothing useful to add.
+fn diagnose_failure(info: &FailureInfo) -> Option<String> {
+    let body = info.body.to_lowercase();
+    let release = info.path.contains("/releases");
+    let tree = info.path.ends_with("/git/trees");
+    let mut hints: Vec<String> = Vec::new();
+
+    match info.status {
+        401 => hints.push("The token is invalid, expired or revoked. Create a new one and update github_cred_alias in .dam/config.toml.".into()),
+        403 | 429 if info.rate_remaining == Some("0") || body.contains("rate limit") => {
+            hints.push("GitHub rate limit reached. Wait a while, then run the command again.".into())
+        }
+        403 if info.sso.is_some() => {
+            hints.push("The organization requires SSO. Authorize this token for it in GitHub's token settings.".into())
+        }
+        403 | 404 => {
+            match info.scopes {
+                Some(scopes) if !has_scope(scopes, "repo") && !has_scope(scopes, "public_repo") => {
+                    hints.push("This token has neither the 'repo' nor the 'public_repo' scope.".into())
+                }
+                Some(scopes) if tree && !has_scope(scopes, "workflow") => {
+                    hints.push("The token has no 'workflow' scope. If this push adds or changes .github/workflows/ files, that is the likely cause.".into())
+                }
+                Some(_) => hints.push("Check the repository name and that your account can write to it.".into()),
+                None => hints.push("Check that the token includes this repository with Contents: Read and write (plus Workflows: Read and write for .github/workflows/ files).".into()),
+            }
+            if let Some(needed) = info.needed {
+                hints.push(format!("GitHub says this request accepts: {}.", needed));
+            }
+            if release {
+                hints.push("Releases need Contents write access. A release that points at workflow changes can need workflow permission too.".into());
+            }
+        }
+        409 if body.contains("repository rule") => {
+            hints.push("A repository rule blocked this write. Check Settings > Rules.".into())
+        }
+        422 if release && body.contains("already_exists") => {
+            hints.push("A release already uses this tag. Choose another version.".into())
+        }
+        422 if release && body.contains("target_commitish") => {
+            hints.push("The release's target stream was not found on GitHub. Push the stream first.".into())
+        }
+        422 if body.contains("protected branch") || body.contains("repository rule") => {
+            hints.push("Branch protection or a repository rule blocked this write.".into())
+        }
+        _ => {}
+    }
+
+    (!hints.is_empty()).then(|| format!("Likely cause: {}", hints.join("\n")))
+}
+
+fn is_dam_internal_path(path: &str) -> bool {
+    path.starts_with(".dam/") || path == ".dam_keep"
+}
+
+fn should_delete_remote_path(path: &str, active_paths: &HashSet<String>) -> bool {
+    !active_paths.contains(path) && !is_dam_internal_path(path)
+}
+
+fn format_post_failure(label: &str, status: reqwest::StatusCode, detail: &str) -> String {
+    if status == reqwest::StatusCode::NOT_FOUND && label == "tree creation" {
+        format!(
+            "{} failed (GitHub returned 404; this is not retried as a transient error):\n{}.\nVerify that the selected token can write repository contents and, when this push includes .github/workflows/, has the required workflow permission. Also verify that GitHub can read the supplied base tree and blob IDs.",
+            label, detail
+        )
+    } else {
+        format!("{} failed:\n{}", label, detail)
+    }
+}
+
 fn extract_commit_tree_sha(commit: &serde_json::Value) -> Option<&str> {
     commit
         .get("commit")
         .and_then(|c| c.get("tree"))
         .and_then(|t| t.get("sha"))
         .and_then(|s| s.as_str())
+}
+
+fn extract_commit_head_shas(commits: &[serde_json::Value]) -> Option<(String, String)> {
+    let head = commits.first()?;
+    let commit_sha = head.get("sha")?.as_str()?;
+    let tree_sha = extract_commit_tree_sha(head)?;
+    Some((commit_sha.to_string(), tree_sha.to_string()))
+}
+
+fn is_dam_bootstrap_commit(commit: &serde_json::Value) -> bool {
+    commit
+        .pointer("/commit/message")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|message| message.trim() == "Initialize DAM Reservoir")
+}
+
+fn remote_seal_id(commit: &serde_json::Value) -> Option<String> {
+    if is_dam_bootstrap_commit(commit) {
+        return None;
+    }
+    let message = commit.pointer("/commit/message")?.as_str().unwrap_or("");
+    let sha = commit.get("sha")?.as_str().unwrap_or("");
+    Some(
+        GitHubSync::extract_dam_seal_id(message)
+            .map(|id| id.trim().trim_matches('"').to_string())
+            .unwrap_or_else(|| format!("seal_git_{}", &sha[..sha.len().min(8)])),
+    )
+}
+
+fn count_local_seal_chain(latest: Option<String>) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut next = latest;
+    let mut visited = HashSet::new();
+    while let Some(id) = next {
+        if !visited.insert(id.clone()) {
+            eprintln!("Warning: cycle detected in local seal history at '{}'.", id);
+            break;
+        }
+        let path = format!(".dam/seals/{}.json", id);
+        let seal = fs::read_to_string(&path)
+            .ok()
+            .and_then(|content| serde_json::from_str::<Seal>(&content).ok());
+        let Some(seal) = seal.filter(|seal| seal.id == id) else {
+            eprintln!("Warning: stream points to missing or invalid seal '{}'; excluding it from sync counts.", id);
+            break;
+        };
+        next = seal.parents.first().cloned();
+        chain.push(id);
+    }
+    chain
+}
+
+fn is_diverged_history(has_valid_local_head: bool, remote_contains_local_head: bool) -> bool {
+    has_valid_local_head && !remote_contains_local_head
+}
+
+fn pull_reached_local_ancestor(seal_id: &str, local_chain: &[String]) -> bool {
+    local_chain.iter().any(|local_id| local_id == seal_id)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DivergentTimelineChoice {
+    Remote,
+    Local,
+}
+
+fn parse_divergent_timeline_choice(input: &str) -> Option<DivergentTimelineChoice> {
+    match input.trim() {
+        "1" => Some(DivergentTimelineChoice::Remote),
+        "2" => Some(DivergentTimelineChoice::Local),
+        _ => None,
+    }
+}
+
+fn choose_divergent_timeline(
+    stream: &str,
+    remote_id: &str,
+    local_id: &str,
+) -> DivergentTimelineChoice {
+    if !crate::prompts::can_prompt() {
+        println!("Interactive timeline selection is unavailable; keeping local seal '{}' active.", local_id);
+        println!("Use an interactive terminal to choose the remote timeline, or pass --force to select it explicitly.");
+        return DivergentTimelineChoice::Local;
+    }
+
+    println!("\n⚠️  DIVERGENT TIMELINES DETECTED!");
+    println!("Both your local machine and GitHub have new, un-shared seals.");
+    println!("All remote seals and files have been safely downloaded to your reservoir.");
+    println!("Which seal do you want to set as the active latest seal for stream '{}' ?", stream);
+    println!("  [1] Remote Latest: {} (Use GitHub's timeline)", remote_id);
+    println!("  [2] Local Latest:  {} (Keep your local timeline)", local_id);
+
+    loop {
+        print!("\nEnter your choice (1 or 2): ");
+        let _ = io::stdout().flush();
+        let mut choice = String::new();
+        match crate::prompts::read_line(&mut choice) {
+            Ok(0) | Err(_) => {
+                println!("Could not read your choice; keeping the local timeline active.");
+                return DivergentTimelineChoice::Local;
+            }
+            Ok(_) => {}
+        }
+        match parse_divergent_timeline_choice(&choice) {
+            Some(DivergentTimelineChoice::Remote) => {
+                println!("✓ The remote timeline will become active.");
+                println!("  Your previous local seal '{}' remains saved in .dam/seals/.", local_id);
+                return DivergentTimelineChoice::Remote;
+            }
+            Some(DivergentTimelineChoice::Local) => {
+                println!("✓ Kept the active stream pointer at Local Latest ({}).", local_id);
+                println!("  The downloaded remote seal '{}' remains saved in .dam/seals/ if you need it later.", remote_id);
+                return DivergentTimelineChoice::Local;
+            }
+            None => println!("Please enter 1 for the remote timeline or 2 for the local timeline."),
+        }
+    }
+}
+
+fn classify_file_diff(
+    local_files: &HashMap<String, String>,
+    remote_files: &HashMap<String, String>,
+    blob_cache: &HashMap<String, String>,
+) -> Vec<(char, String)> {
+    let mut changes = Vec::new();
+    for (path, local_hash) in local_files {
+        match remote_files.get(path) {
+            None => changes.push(('+', path.clone())),
+            Some(remote_sha) if blob_cache.get(local_hash) != Some(remote_sha) => {
+                changes.push(('~', path.clone()))
+            }
+            Some(_) => {}
+        }
+    }
+    changes.extend(
+        remote_files
+            .keys()
+            .filter(|path| !local_files.contains_key(*path))
+            .map(|path| ('-', path.clone())),
+    );
+    changes.sort_by(|a, b| a.1.cmp(&b.1));
+    changes
 }
 
 /// Deduplicates files to upload by content hash and skips entries already in the repo's blob cache.
@@ -125,17 +369,17 @@ impl GitHubSync {
         let token = match auth {
             AuthMethod::FineGrainedToken { token } | AuthMethod::ClassicToken { token } => token,
             AuthMethod::SshKey { .. } => {
-                panic!(
-                    "Error: SSH authentication is configured, but the current GitHub Provider utilizes REST APIs which require a Personal Access Token."
-                );
+                eprintln!("Error: SSH authentication is configured, but GitHub REST API operations require a personal access token.");
+                String::new()
             }
         };
 
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            format!("Bearer {}", token).parse().unwrap(),
-        );
+        if !token.is_empty() {
+            if let Ok(value) = format!("Bearer {}", token).parse() {
+                headers.insert(reqwest::header::AUTHORIZATION, value);
+            }
+        }
         headers.insert(
             reqwest::header::ACCEPT,
             "application/vnd.github.v3+json".parse().unwrap(),
@@ -298,7 +542,7 @@ impl GitHubSync {
 
     /// Bootstraps an empty GitHub repository via the Contents API so the Git Data API
     /// (blobs, trees, commits, refs) becomes available, and polls until the commit is readable.
-    fn bootstrap_empty_repo(&self) -> Result<(), Box<dyn Error>> {
+    fn bootstrap_empty_repo(&self) -> Result<(String, String), Box<dyn Error>> {
         println!(
             "💡 Empty repository detected. Bootstrapping initial commit to initialize GitHub Git DB..."
         );
@@ -323,30 +567,36 @@ impl GitHubSync {
         }
 
         let bootstrap_commit_sha = init_res
-            .json::<serde_json::Value>()
-            .ok()
-            .and_then(|v| v["commit"]["sha"].as_str().map(String::from));
+            .json::<serde_json::Value>()?
+            .get("commit")
+            .and_then(|commit| commit.get("sha"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or("GitHub created the bootstrap file but returned no commit SHA")?;
 
-        if let Some(commit_sha) = bootstrap_commit_sha {
-            let verify_url = format!(
-                "https://api.github.com/repos/{}/{}/git/commits/{}",
-                self.owner, self.repo, commit_sha
-            );
-            let mut delay_ms = 300u64;
-            for _ in 0..10 {
-                if let Ok(resp) = self.client.get(&verify_url).send() {
-                    if resp.status().is_success() {
-                        return Ok(());
-                    }
-                }
+        let verify_url = format!(
+            "https://api.github.com/repos/{}/{}/git/commits/{}",
+            self.owner, self.repo, bootstrap_commit_sha
+        );
+        let mut delay_ms = 300u64;
+        for attempt in 0..10 {
+            if let Ok(resp) = self.client.get(&verify_url).send()
+                && resp.status().is_success()
+                && let Ok(commit) = resp.json::<serde_json::Value>()
+                && let Some(tree_sha) = commit
+                    .get("tree")
+                    .and_then(|tree| tree.get("sha"))
+                    .and_then(serde_json::Value::as_str)
+            {
+                return Ok((bootstrap_commit_sha, tree_sha.to_string()));
+            }
+            if attempt < 9 {
                 thread::sleep(Duration::from_millis(delay_ms));
                 delay_ms = (delay_ms * 2).min(1500);
             }
-        } else {
-            thread::sleep(Duration::from_millis(1500));
         }
 
-        Ok(())
+        Err("GitHub accepted the bootstrap file but its commit/tree was not readable after polling".into())
     }
 
     /// Concurrently downloads any blobs not already present in `.dam/objects` and updates `pull_cache`.
@@ -479,8 +729,8 @@ impl GitHubSync {
         Ok(count)
     }
 
-    /// POST with retry/backoff. Retries timeouts, connection errors, 409/404 (fresh-repo
-    /// replication lag), 429, 5xx and secondary rate limits (honouring Retry-After).
+    /// POST with retry/backoff. Retries timeouts, connection errors, 409, 429, 5xx and
+    /// secondary rate limits (honouring Retry-After). A 404 is treated as permanent.
     fn post_retry(
         &self,
         url: &str,
@@ -515,15 +765,14 @@ impl GitHubSync {
                     let lower = detail.to_lowercase();
 
                     let hard_rate_limit = st == S::FORBIDDEN && remaining_zero && retry_after.is_none();
-                    let retryable = !hard_rate_limit
-                        && (st == S::CONFLICT
-                            || st == S::NOT_FOUND
-                            || st == S::TOO_MANY_REQUESTS
-                            || st.is_server_error()
-                            || (st == S::FORBIDDEN
-                                && (retry_after.is_some() || lower.contains("rate limit"))));
+                    let retryable = is_retryable_post_status(
+                        st,
+                        hard_rate_limit,
+                        retry_after,
+                        &lower,
+                    );
                     if !retryable {
-                        return Err(format!("{} failed:\n{}", label, detail).into());
+                        return Err(format_post_failure(label, st, &detail).into());
                     }
                     if let Some(s) = retry_after {
                         wait_ms = s.max(1) * 1000;
@@ -601,6 +850,25 @@ impl GitHubSync {
                         self.clear_blob_cache();
                         println!("  ⚠️ Cleared the upload-resume cache; re-run the push to re-upload blobs.");
                     }
+                    // GitHub answers 404 (not 403) when the token may not write workflow files.
+                    // The wording avoids is_tree_not_found_error, so blobs are not re-uploaded.
+                    if msg.contains("HTTP 404")
+                        && !msg.contains("Check the repository name")
+                        && items[pos..end].iter().any(|item| {
+                            item["path"]
+                                .as_str()
+                                .is_some_and(|path| path.starts_with(".github/workflows/"))
+                        })
+                    {
+                        return Err(format!(
+                            "GitHub returned 404 for a tree containing .github/workflows/ files.\n\
+                             Most likely the token lacks workflow permission: add the 'workflow' \
+                             scope (classic token) or 'Workflows: Read and write' (fine-grained).\n\
+                             Also check that the token has contents write access to {}/{}.",
+                            self.owner, self.repo
+                        )
+                        .into());
+                    }
                     return Err(e);
                 }
             }
@@ -610,14 +878,45 @@ impl GitHubSync {
 
     fn format_api_response(resp: reqwest::blocking::Response) -> String {
         let status = resp.status();
-        let body = resp.text().unwrap_or_else(|_| "<unable to read response body>".to_string());
-        let preview = body.lines().take(10).collect::<Vec<_>>().join("\n");
-        let truncated = if preview.len() > 1000 {
-            format!("{}...", &preview[..1000])
-        } else {
-            preview
+        let path = resp.url().path().to_string();
+        let header = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
         };
-        format!("HTTP {}\n{}", status, truncated)
+        let scopes = header("x-oauth-scopes");
+        let needed = header("x-accepted-github-permissions");
+        let sso = header("x-github-sso");
+        let rate_remaining = header("x-ratelimit-remaining");
+        let body = resp
+            .text()
+            .unwrap_or_else(|_| "<unable to read response body>".to_string());
+
+        let hint = diagnose_failure(&FailureInfo {
+            status: status.as_u16(),
+            path: &path,
+            body: &body,
+            scopes: scopes.as_deref(),
+            needed: needed.as_deref(),
+            sso: sso.as_deref(),
+            rate_remaining: rate_remaining.as_deref(),
+        });
+        let mut preview: String = body
+            .lines()
+            .take(10)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .chars()
+            .take(1000)
+            .collect();
+        if preview.len() < body.trim_end().len() {
+            preview.push_str("...");
+        }
+        match hint {
+            Some(hint) => format!("HTTP {}\n{}\n{}", status, preview, hint),
+            None => format!("HTTP {}\n{}", status, preview),
+        }
     }
 
     fn parse_cred(cred: Credential) -> AuthMethod {
@@ -643,6 +942,13 @@ impl GitHubSync {
             }
         }
 
+        if !crate::prompts::can_prompt() {
+            eprintln!("GitHub credentials are not configured. Set github_cred_alias to an existing credential alias; headless mode will not prompt or create credentials.");
+            return AuthMethod::FineGrainedToken {
+                token: String::new(),
+            };
+        }
+
         println!("\n🔑 Authentication Required for GitHub Provider");
         let aliases = load_aliases();
 
@@ -656,14 +962,20 @@ impl GitHubSync {
             io::stdout().flush().unwrap();
 
             let mut choice = String::new();
-            io::stdin().read_line(&mut choice).unwrap();
+            let _ = crate::prompts::read_line(&mut choice);
             let choice_idx = choice.trim().parse::<usize>().unwrap_or(0);
 
             if choice_idx > 0 && choice_idx <= aliases.len() {
                 let chosen_alias = &aliases[choice_idx - 1];
-                let cred = get_credential(chosen_alias, false)
+                let cred = match get_credential(chosen_alias, false)
                     .or_else(|_| get_credential(chosen_alias, true))
-                    .expect("Failed to load credential");
+                {
+                    Ok(credential) => credential,
+                    Err(error) => {
+                        eprintln!("Failed to load credential '{}': {}", chosen_alias, error);
+                        return AuthMethod::FineGrainedToken { token: String::new() };
+                    }
+                };
 
                 let updated_content =
                     set_toml_val(&content, "github_cred_alias", chosen_alias, true);
@@ -676,7 +988,7 @@ impl GitHubSync {
         print!("Enter new alias name (e.g., github_token_main): ");
         io::stdout().flush().unwrap();
         let mut alias = String::new();
-        io::stdin().read_line(&mut alias).unwrap();
+        let _ = crate::prompts::read_line(&mut alias);
         let alias = alias.trim().to_string();
 
         println!("Select Type:");
@@ -686,18 +998,19 @@ impl GitHubSync {
         print!("Choice [1-3]: ");
         io::stdout().flush().unwrap();
         let mut choice = String::new();
-        io::stdin().read_line(&mut choice).unwrap();
+        let _ = crate::prompts::read_line(&mut choice);
 
         let (cred_type, secret) = match choice.trim() {
             "3" => {
                 print!("Enter path to private SSH key: ");
                 io::stdout().flush().unwrap();
                 let mut path = String::new();
-                io::stdin().read_line(&mut path).unwrap();
+                let _ = crate::prompts::read_line(&mut path);
                 ("SshKey", path.trim().to_string())
             }
             _ => {
-                let token = rpassword::prompt_password("Enter GitHub Token: ").unwrap();
+                let token = crate::prompts::read_secret("Enter GitHub Token: ")
+                    .unwrap_or_default();
                 let ctype = if choice.trim() == "1" {
                     "FineGrainedToken"
                 } else {
@@ -714,13 +1027,20 @@ impl GitHubSync {
             extra: None,
         };
 
+        if alias.is_empty() || cred.secret.is_empty() {
+            eprintln!("Credential setup cancelled: both the alias and secret must be provided.");
+            return AuthMethod::FineGrainedToken { token: String::new() };
+        }
+
         if let Err(e) = save_credential(cred.clone(), false) {
             println!(
                 "⚠️ OS Keychain failed ({}). Falling back to encrypted Vault...",
                 e
             );
-            save_credential(cred.clone(), true).expect("Vault save failed");
-            println!("✓ Credential saved to Encrypted Vault.");
+            match save_credential(cred.clone(), true) {
+                Ok(()) => println!("✓ Credential saved to Encrypted Vault."),
+                Err(error) => println!("❌ Could not save credential to the encrypted vault: {error}"),
+            }
         } else {
             println!("✓ Credential saved to OS Keychain.");
         }
@@ -745,7 +1065,7 @@ impl GitHubSync {
         print!("Enter target GitHub repository (format: owner/repo_name): ");
         io::stdout().flush().unwrap();
         let mut input = String::new();
-        io::stdin().read_line(&mut input).unwrap();
+        let _ = crate::prompts::read_line(&mut input);
         let repo_str = input.trim();
         let parts: Vec<&str> = repo_str.split('/').collect();
 
@@ -756,26 +1076,15 @@ impl GitHubSync {
             return (parts[0].to_string(), parts[1].to_string());
         }
 
-        panic!("Error: Invalid repository format. Sync aborted.");
+        eprintln!("Error: GitHub repository is not configured. Set github_repo to owner/repo in .dam/config.toml before using GitHub sync.");
+        (String::new(), String::new())
     }
 }
 
 impl SyncProvider for GitHubSync {
     fn check_diff(&self, stream: &str) -> Result<(usize, usize), Box<dyn Error>> {
-        let mut local_seals = Vec::new();
         let meta = crate::commands::stream::get_or_create_meta(stream);
-        let mut current_seal_id = meta.latest_seal;
-
-        while let Some(sid) = current_seal_id {
-            local_seals.push(sid.clone());
-            if let Ok(content) = fs::read_to_string(format!(".dam/seals/{}.json", sid)) {
-                if let Ok(seal) = serde_json::from_str::<Seal>(&content) {
-                    current_seal_id = seal.parents.first().cloned();
-                    continue;
-                }
-            }
-            break;
-        }
+        let local_seals = count_local_seal_chain(meta.latest_seal);
 
         let commits_url = format!(
             "https://api.github.com/repos/{}/{}/commits?sha={}&per_page=100",
@@ -812,13 +1121,12 @@ impl SyncProvider for GitHubSync {
 
         // Build a remote seal id list using deterministic mapping for non-DAM commits.
         for c in &commits {
-            let msg = c["commit"]["message"].as_str().unwrap_or("");
-            let sha = c["sha"].as_str().unwrap_or("");
-            let seal_id = Self::extract_dam_seal_id(msg)
-                .map(|s| s.trim().trim_matches('"').to_string())
-                .unwrap_or_else(|| format!("seal_git_{}", &sha[..sha.len().min(8)]));
-
-            remote_seal_ids.push(seal_id);
+            if is_dam_bootstrap_commit(c) {
+                continue;
+            }
+            if let Some(seal_id) = remote_seal_id(c) {
+                remote_seal_ids.push(seal_id);
+            }
         }
 
         // Optional debug dump when troubleshooting mismatched ahead/behind counts
@@ -844,24 +1152,11 @@ impl SyncProvider for GitHubSync {
         }
 
         let mut behind = 0;
-        // Build a set of seal files present on disk so we don't count already-downloaded
-        // seals as 'missing' just because the active meta chain doesn't include them.
-        let mut seals_on_disk = std::collections::HashSet::new();
-        if let Ok(entries) = fs::read_dir(".dam/seals") {
-            for e in entries.flatten() {
-                if let Some(name) = e.file_name().to_str() {
-                    // strip optional extension if present
-                    let id = name.trim().trim_end_matches(".json").to_string();
-                    seals_on_disk.insert(id);
-                }
-            }
-        }
-
         for sid in &remote_seal_ids {
             if sid.is_empty() {
                 continue;
             }
-            if local_seals.contains(sid) || seals_on_disk.contains(sid) {
+            if local_seals.contains(sid) {
                 break;
             }
             behind += 1;
@@ -870,7 +1165,83 @@ impl SyncProvider for GitHubSync {
         Ok((ahead, behind))
     }
 
-    fn push(&self, stream: &str) -> Result<(), Box<dyn Error>> {
+    fn show_diff(&self, stream: &str) -> Result<(), Box<dyn Error>> {
+        let meta = crate::commands::stream::get_or_create_meta(stream);
+        let local_files: HashMap<String, String> = if let Some(seal_id) = meta.latest_seal {
+            let seal_path = format!(".dam/seals/{seal_id}.json");
+            let content = fs::read_to_string(&seal_path)?;
+            let seal: Seal = serde_json::from_str(&content)?;
+            seal.files
+                .into_iter()
+                .filter(|entry| !entry.is_dir && !is_dam_internal_path(&entry.path))
+                .map(|entry| (normalize_git_path(&entry.path), entry.hash))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        let commits_url = format!(
+            "https://api.github.com/repos/{}/{}/commits?sha={}&per_page=1",
+            self.owner, self.repo, stream
+        );
+        let commits_resp = self.client.get(&commits_url).send()?;
+        if is_empty_repo_status(commits_resp.status()) {
+            println!("File diff for '{stream}': remote branch is empty.");
+            for path in local_files.keys() {
+                println!("  + {path}");
+            }
+            return Ok(());
+        }
+        if !commits_resp.status().is_success() {
+            return Err(format!(
+                "Could not load remote branch '{stream}':\n{}",
+                Self::format_api_response(commits_resp)
+            )
+            .into());
+        }
+        let commits: Vec<serde_json::Value> = commits_resp.json()?;
+        let Some((_, tree_sha)) = extract_commit_head_shas(&commits) else {
+            println!("File diff for '{stream}': no remote tree is available.");
+            return Ok(());
+        };
+        let tree_url = format!(
+            "https://api.github.com/repos/{}/{}/git/trees/{}?recursive=1",
+            self.owner, self.repo, tree_sha
+        );
+        let response = self.get_retry(&tree_url, Duration::from_secs(90), "remote diff tree")?;
+        let tree: serde_json::Value = response.json()?;
+        let mut remote_files = HashMap::new();
+        if let Some(entries) = tree["tree"].as_array() {
+            for entry in entries {
+                if entry["type"] != "blob" {
+                    continue;
+                }
+                let Some(path) = entry["path"].as_str() else {
+                    continue;
+                };
+                if is_dam_internal_path(path) {
+                    continue;
+                }
+                if let Some(sha) = entry["sha"].as_str() {
+                    remote_files.insert(normalize_git_path(path), sha.to_string());
+                }
+            }
+        }
+
+        let blob_cache = self.load_blob_cache();
+        let changes = classify_file_diff(&local_files, &remote_files, &blob_cache);
+        println!("File diff for '{stream}' (+ local, - remote-only, ~ changed/uncached):");
+        if changes.is_empty() {
+            println!("  No file-level differences detected.");
+        } else {
+            for (kind, path) in changes {
+                println!("  {kind} {path}");
+            }
+        }
+        Ok(())
+    }
+
+    fn push(&self, stream: &str, force: bool) -> Result<(), Box<dyn Error>> {
         let meta = crate::commands::stream::get_or_create_meta(stream);
         let latest_seal_id = meta
             .latest_seal
@@ -885,40 +1256,63 @@ impl SyncProvider for GitHubSync {
             "https://api.github.com/repos/{}/{}/commits?sha={}&per_page=100",
             self.owner, self.repo, stream
         );
-        let commits_resp = self.client.get(&commits_url).send();
+        let commits_resp = self.client.get(&commits_url).send()?;
+        // Only classic and OAuth tokens report scopes; None means unknown.
+        let token_scopes = commits_resp
+            .headers()
+            .get("x-oauth-scopes")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
 
         let mut base_git_sha = None;
         let mut base_seal_id = None;
         let mut parent_shas = Vec::new();
         let mut repo_is_empty = false;
 
-        if let Ok(resp) = commits_resp {
-            if is_empty_repo_status(resp.status()) {
-                repo_is_empty = true;
-            } else if resp.status().is_success() {
-                let commits: Vec<serde_json::Value> = resp.json()?;
-                if let Some(head_commit) = commits.first() {
-                    if let Some(s) = head_commit["sha"].as_str() {
-                        parent_shas.push(s.to_string());
-                    }
-                }
-                for c in &commits {
-                    let msg = c["commit"]["message"].as_str().unwrap_or("");
-                    let sha = c["sha"].as_str().unwrap_or("");
-                    let sid = Self::extract_seal_id(msg, sha);
-                    if Path::new(&format!(".dam/seals/{}.json", sid)).exists() {
-                        base_seal_id = Some(sid);
-                        if let Some(tree_sha) = extract_commit_tree_sha(c) {
-                            base_git_sha = Some(tree_sha.to_string());
-                        }
-                        break;
-                    }
+        if is_empty_repo_status(commits_resp.status()) {
+            repo_is_empty = true;
+        } else if commits_resp.status().is_success() {
+            let commits: Vec<serde_json::Value> = commits_resp.json()?;
+            if let Some((commit_sha, tree_sha)) = extract_commit_head_shas(&commits) {
+                parent_shas.push(commit_sha);
+                // Always extend the actual remote head tree, even when its commit is not
+                // represented by a local DAM seal (for example the .dam_keep bootstrap).
+                base_git_sha = Some(tree_sha);
+            }
+            for c in &commits {
+                let msg = c["commit"]["message"].as_str().unwrap_or("");
+                let sha = c["sha"].as_str().unwrap_or("");
+                let sid = Self::extract_seal_id(msg, sha);
+                if Path::new(&format!(".dam/seals/{}.json", sid)).exists() {
+                    base_seal_id = Some(sid);
+                    break;
                 }
             }
+        } else if commits_resp.status() == reqwest::StatusCode::NOT_FOUND {
+            let repo_url = format!("https://api.github.com/repos/{}/{}", self.owner, self.repo);
+            let repo_resp = self.client.get(repo_url).send()?;
+            if !repo_resp.status().is_success() {
+                return Err(format!(
+                    "GitHub repository {}/{} is not readable. Check github_repo and token access.\n{}",
+                    self.owner,
+                    self.repo,
+                    Self::format_api_response(repo_resp)
+                )
+                .into());
+            }
+        } else {
+            return Err(format!(
+                "GitHub returned an error while reading remote stream '{}':\n{}",
+                stream,
+                Self::format_api_response(commits_resp)
+            )
+            .into());
         }
 
         if repo_is_empty {
-            self.bootstrap_empty_repo()?;
+            let (commit_sha, tree_sha) = self.bootstrap_empty_repo()?;
+            parent_shas.push(commit_sha);
+            base_git_sha = Some(tree_sha);
         } else if parent_shas.is_empty() {
             let base_stream = meta.target.as_deref().unwrap_or("main");
             println!(
@@ -929,28 +1323,26 @@ impl SyncProvider for GitHubSync {
                 "https://api.github.com/repos/{}/{}/git/refs/heads/{}",
                 self.owner, self.repo, base_stream
             );
-            if let Ok(base_res) = self.client.get(&base_ref_url).send() {
-                if base_res.status().is_success() {
-                    if let Some(sha_str) = base_res
-                        .json::<serde_json::Value>()
-                        .ok()
-                        .and_then(|v| v["object"]["sha"].as_str().map(String::from))
-                    {
-                        parent_shas.push(sha_str.clone());
-                        let commit_url = format!(
-                            "https://api.github.com/repos/{}/{}/git/commits/{}",
-                            self.owner, self.repo, sha_str
-                        );
-                        if let Ok(c_res) = self.client.get(&commit_url).send() {
-                            if let Ok(c_val) = c_res.json::<serde_json::Value>() {
-                                if let Some(tree_sha) = c_val
-                                    .get("tree")
-                                    .and_then(|t| t.get("sha"))
-                                    .and_then(|s| s.as_str())
-                                {
-                                    base_git_sha = Some(tree_sha.to_string());
-                                }
-                            }
+            let base_res = self.client.get(&base_ref_url).send()?;
+            if base_res.status().is_success() {
+                if let Some(sha_str) = base_res
+                    .json::<serde_json::Value>()
+                    .ok()
+                    .and_then(|v| v["object"]["sha"].as_str().map(String::from))
+                {
+                    parent_shas.push(sha_str.clone());
+                    let commit_url = format!(
+                        "https://api.github.com/repos/{}/{}/git/commits/{}",
+                        self.owner, self.repo, sha_str
+                    );
+                    let commit_res = self.client.get(&commit_url).send()?;
+                    if commit_res.status().is_success() {
+                        if let Some(tree_sha) = commit_res
+                            .json::<serde_json::Value>()
+                            .ok()
+                            .and_then(|v| v["tree"]["sha"].as_str().map(String::from))
+                        {
+                            base_git_sha = Some(tree_sha);
                         }
                     }
                 }
@@ -965,10 +1357,28 @@ impl SyncProvider for GitHubSync {
                     ))
                     .send()?;
                 if is_empty_repo_status(commits_res.status()) {
-                    self.bootstrap_empty_repo()?;
+                    let (commit_sha, tree_sha) = self.bootstrap_empty_repo()?;
+                    parent_shas.push(commit_sha);
+                    base_git_sha = Some(tree_sha);
                 } else if commits_res.status() == reqwest::StatusCode::NOT_FOUND {
-                    return Err("Repository not found. Please ensure target repository exists and permissions are correct.".into());
+                    return Err("GitHub repository has no readable default branch. The configured repository may be empty or inaccessible; ensure its initial commit is visible and the token has repository contents access.".into());
+                } else if commits_res.status().is_success() {
+                    let commits = commits_res.json::<Vec<serde_json::Value>>()?;
+                    if let Some((commit_sha, tree_sha)) = extract_commit_head_shas(&commits) {
+                        parent_shas.push(commit_sha);
+                        base_git_sha = Some(tree_sha);
+                    }
+                } else {
+                    return Err(format!(
+                        "GitHub returned an error while locating the default branch:\n{}",
+                        Self::format_api_response(commits_res)
+                    )
+                    .into());
                 }
+            }
+
+            if !parent_shas.is_empty() && base_git_sha.is_none() {
+                return Err("Found a remote parent commit but could not read its tree SHA; refusing to create a detached remote tree. Check repository permissions and retry.".into());
             }
         }
 
@@ -1036,6 +1446,19 @@ impl SyncProvider for GitHubSync {
         }
 
         let total = changed_files.len();
+
+        let lacks_workflow = token_scopes
+            .as_deref()
+            .is_some_and(|scopes| !has_scope(scopes, "workflow"));
+        if lacks_workflow
+            && changed_files
+                .iter()
+                .any(|f| f.path.starts_with(".github/workflows/"))
+        {
+            eprintln!(
+                "⚠️ This push includes workflow files, but your token has no 'workflow' scope. GitHub may reject it."
+            );
+        }
         let mut blob_cache = self.load_blob_cache();
         let blob_url = format!(
             "https://api.github.com/repos/{}/{}/git/blobs",
@@ -1241,7 +1664,7 @@ impl SyncProvider for GitHubSync {
         if base_git_sha.is_some() {
             for remote_p in remote_paths {
                 let norm_remote = normalize_git_path(&remote_p);
-                if !active_paths.contains(&norm_remote) && !norm_remote.starts_with(".dam/") {
+                if should_delete_remote_path(&norm_remote, &active_paths) {
                     tree_items.push(serde_json::json!({ "path": norm_remote, "mode": "100644", "type": "blob", "sha": serde_json::Value::Null }));
                 }
             }
@@ -1286,10 +1709,16 @@ impl SyncProvider for GitHubSync {
             "https://api.github.com/repos/{}/{}/git/refs/heads/{}",
             self.owner, self.repo, stream
         );
-        let update_ref_body = serde_json::json!({ "sha": new_commit_sha, "force": true });
+        let update_ref_body = serde_json::json!({ "sha": new_commit_sha, "force": force });
         let patch_res = self.client.patch(&ref_url).json(&update_ref_body).send()?;
 
         if !patch_res.status().is_success() {
+            let status = patch_res.status().as_u16();
+            let detail = Self::format_api_response(patch_res);
+            // Only a missing ref should fall through to creating one.
+            if !(status == 404 || detail.contains("Reference does not exist")) {
+                return Err(format!("updating refs/heads/{} failed:\n{}", stream, detail).into());
+            }
             let create_ref_url = format!(
                 "https://api.github.com/repos/{}/{}/git/refs",
                 self.owner, self.repo
@@ -1399,7 +1828,7 @@ impl SyncProvider for GitHubSync {
         result
     }
 
-    fn pull(&self, stream: &str) -> Result<(), Box<dyn Error>> {
+    fn pull(&self, stream: &str, force: bool) -> Result<(), Box<dyn Error>> {
         println!("📡 Checking remote Git commits for stream '{}'...", stream);
 
         let commits_url = format!(
@@ -1426,34 +1855,27 @@ impl SyncProvider for GitHubSync {
         let mut local_meta = crate::commands::stream::get_or_create_meta(stream);
         let original_local_seal_id = local_meta.latest_seal.clone();
         // 1. Gather our local history chain
-        let mut local_seals = Vec::new();
-        let mut temp_sid = original_local_seal_id.clone();
-        while let Some(sid) = temp_sid {
-            local_seals.push(sid.clone());
-            if let Ok(content) = fs::read_to_string(format!(".dam/seals/{}.json", sid)) {
-                if let Ok(seal) = serde_json::from_str::<Seal>(&content) {
-                    temp_sid = seal.parents.first().cloned();
-                    continue;
-                }
-            }
-            break;
-        }
+        let local_seals = count_local_seal_chain(original_local_seal_id.clone());
         // 2. See what commits GitHub has that we don't
         let mut missing_commits: Vec<(serde_json::Value, String)> = Vec::new();
-        let mut remote_head_seal_id = None;
+        let local_head_id = local_seals.first().cloned();
+        let mut remote_contains_local_head = false;
 
         for c in &commits {
-            let msg = c["commit"]["message"].as_str().unwrap_or("");
-            let sha = c["sha"].as_str().unwrap_or("");
-            let expected_sid = Self::extract_dam_seal_id(msg)
-                .unwrap_or_else(|| format!("seal_git_{}", &sha[..sha.len().min(8)]));
+            if is_dam_bootstrap_commit(c) {
+                continue;
+            }
+            let Some(expected_sid) = remote_seal_id(c) else {
+                continue;
+            };
 
-            if remote_head_seal_id.is_none() {
-                remote_head_seal_id = Some(expected_sid.clone());
+            if local_head_id.as_deref() == Some(expected_sid.as_str()) {
+                remote_contains_local_head = true;
             }
 
-            // If we already have this seal in our chain or on disk, stop collecting missing commits.
-            if local_seals.contains(&expected_sid) || Path::new(&format!(".dam/seals/{}.json", expected_sid)).exists() {
+            // Only active local ancestry is a history join. A seal downloaded by an earlier
+            // non-forced pull is not active and must not block a later explicit --force pull.
+            if pull_reached_local_ancestor(&expected_sid, &local_seals) {
                 break;
             }
 
@@ -1461,18 +1883,22 @@ impl SyncProvider for GitHubSync {
         }
 
         if missing_commits.is_empty() {
-            println!(
-                "✅ Local stream '{}' is already up to date with remote.",
-                stream
-            );
+            if force {
+                let remote_head = commits.iter().find_map(remote_seal_id);
+                local_meta.latest_seal = remote_head;
+                crate::commands::stream::save_meta(&local_meta);
+                println!("--force selected the remote branch head for stream '{}'.", stream);
+            } else {
+                println!(
+                    "✅ Local stream '{}' is already up to date with remote.",
+                    stream
+                );
+            }
             return Ok(());
         }
         // 3. Check for divergence (We have local seals that remote doesn't know about)
-        let is_diverged = if let Some(ref remote_head) = remote_head_seal_id {
-            !local_seals.contains(remote_head) && original_local_seal_id.is_some()
-        } else {
-            false
-        };
+        let valid_local_head = local_seals.first().cloned();
+        let is_diverged = is_diverged_history(valid_local_head.is_some(), remote_contains_local_head);
         // 4. Download missing history objects and seals safely to disk first
         missing_commits.reverse();
         println!(
@@ -1582,9 +2008,9 @@ impl SyncProvider for GitHubSync {
                 Some(id) => vec![id],
                 None => {
                     if !is_diverged {
-                        original_local_seal_id
+                        valid_local_head
                             .clone()
-                            .map(|s| vec![s])
+                            .map(|seal_id| vec![seal_id])
                             .unwrap_or_default()
                     } else {
                         vec![]
@@ -1610,55 +2036,20 @@ impl SyncProvider for GitHubSync {
             total_downloaded_blobs,
             pull_started.elapsed().as_secs_f32()
         );
-        // 5. INTERACTIVE DIVERGENCE RESOLUTION
+        // Divergent pulls retain the local pointer unless the caller explicitly forces remote.
         if is_diverged {
-            let local_id = original_local_seal_id.as_ref().unwrap();
-            let remote_id = current_remote_seal_id.as_ref().unwrap();
-
-            println!("\n⚠️  DIVERGENT TIMELINES DETECTED!");
-            println!("--------------------------------------------------");
-            println!("Both your local machine and GitHub have new, un-shared seals.");
-            println!("All remote seals and files have been safely downloaded to your reservoir.");
-            println!(
-                "\nWhich seal do you want to set as the active latest seal for stream '{}'?",
-                stream
-            );
-            println!(
-                "  [1] Remote Latest : {} (Use GitHub's timeline)",
-                remote_id
-            );
-            println!(
-                "  [2] Local Latest  : {} (Keep your local timeline)",
-                local_id
-            );
-            print!("\nEnter your choice (1 or 2): ");
-            io::stdout().flush()?;
-
-            let mut choice = String::new();
-            io::stdin().read_line(&mut choice)?;
-
-            match choice.trim() {
-                "1" => {
+            if let (Some(local_id), Some(remote_id)) =
+                (original_local_seal_id.as_ref(), current_remote_seal_id.as_ref())
+            {
+                let select_remote = force
+                    || choose_divergent_timeline(stream, remote_id, local_id)
+                        == DivergentTimelineChoice::Remote;
+                if select_remote {
                     local_meta.latest_seal = Some(remote_id.clone());
-                    println!(
-                        "✓ Updated active stream pointer to Remote Latest ({}).",
-                        remote_id
-                    );
-                    println!(
-                        "  Note: Your previous local seal ({}) is still saved in .dam/seals/.",
-                        local_id
-                    );
-                }
-                "2" | _ => {
-                     // Do nothing to local_meta.latest_seal, keep it pointing to local_id
-                    println!(
-                        "✓ Kept active stream pointer at Local Latest ({}).",
-                        local_id
-                    );
-                    println!(
-                        "  Note: The downloaded remote seal ({}) is saved in .dam/seals/ if you need it later.",
-                        remote_id
-                    );
+                    if force {
+                        println!("--force selected remote seal '{}' as active.", remote_id);
+                        println!("The previous local seal '{}' remains in .dam/seals/.", local_id);
+                    }
                 }
             }
         } else {
@@ -1815,6 +2206,58 @@ mod tests {
     }
 
     #[test]
+    fn post_retry_policy_does_not_retry_not_found() {
+        assert!(!is_retryable_post_status(
+            reqwest::StatusCode::NOT_FOUND,
+            false,
+            None,
+            "not found"
+        ));
+        assert!(is_retryable_post_status(
+            reqwest::StatusCode::CONFLICT,
+            false,
+            None,
+            "conflict"
+        ));
+        assert!(is_retryable_post_status(
+            reqwest::StatusCode::FORBIDDEN,
+            false,
+            Some(2),
+            "secondary rate limit"
+        ));
+        assert!(!is_retryable_post_status(
+            reqwest::StatusCode::FORBIDDEN,
+            true,
+            None,
+            "rate limit"
+        ));
+    }
+
+    #[test]
+    fn tree_not_found_error_includes_configuration_guidance() {
+        let error = format_post_failure(
+            "tree creation",
+            reqwest::StatusCode::NOT_FOUND,
+            "HTTP 404 Not Found",
+        );
+        assert!(error.contains("not retried"));
+        assert!(error.contains("workflow"));
+        assert!(error.contains("base tree"));
+    }
+
+    #[test]
+    fn remote_tree_deletion_preserves_dam_bootstrap_marker() {
+        let active = HashSet::new();
+        assert!(!should_delete_remote_path(".dam_keep", &active));
+        assert!(!should_delete_remote_path(".dam/CURRENT", &active));
+        assert!(should_delete_remote_path("obsolete.txt", &active));
+        assert!(!should_delete_remote_path(
+            "still-here.txt",
+            &HashSet::from(["still-here.txt".to_string()])
+        ));
+    }
+
+    #[test]
     fn extracts_tree_sha_directly_from_commit_list_entry() {
         let entry = serde_json::json!({
             "sha": "abc12345",
@@ -1825,6 +2268,101 @@ mod tests {
         });
         assert_eq!(extract_commit_tree_sha(&entry), Some("deadbeef1234567890"));
         assert_eq!(extract_commit_tree_sha(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn extracts_remote_head_tree_for_non_dam_bootstrap_commit() {
+        let commits = vec![serde_json::json!({
+            "sha": "commit-sha",
+            "commit": {
+                "message": "Initialize DAM Reservoir",
+                "tree": { "sha": "tree-containing-dam-keep" }
+            }
+        })];
+        assert_eq!(
+            extract_commit_head_shas(&commits),
+            Some((
+                "commit-sha".to_string(),
+                "tree-containing-dam-keep".to_string()
+            ))
+        );
+        assert_eq!(
+            extract_commit_head_shas(&[serde_json::json!({ "sha": "commit-without-tree" })]),
+            None
+        );
+        assert_eq!(extract_commit_head_shas(&[]), None);
+    }
+
+    #[test]
+    fn bootstrap_commit_is_not_counted_as_a_remote_seal() {
+        let bootstrap = serde_json::json!({
+            "sha": "bootstrap-sha",
+            "commit": { "message": "Initialize DAM Reservoir" }
+        });
+        assert!(is_dam_bootstrap_commit(&bootstrap));
+        assert_eq!(remote_seal_id(&bootstrap), None);
+
+        let dam_commit = serde_json::json!({
+            "sha": "dam-sha",
+            "commit": { "message": "first seal\n\n[dam:seal_001]" }
+        });
+        assert_eq!(remote_seal_id(&dam_commit).as_deref(), Some("seal_001"));
+    }
+
+    #[test]
+    fn absent_local_head_has_zero_local_seals() {
+        assert!(count_local_seal_chain(None).is_empty());
+    }
+
+    #[test]
+    fn only_a_remote_history_missing_the_local_head_is_divergent() {
+        assert!(!is_diverged_history(false, false));
+        assert!(!is_diverged_history(true, true));
+        assert!(is_diverged_history(true, false));
+    }
+
+    #[test]
+    fn parses_interactive_divergent_timeline_choices() {
+        assert_eq!(
+            parse_divergent_timeline_choice("1\n"),
+            Some(DivergentTimelineChoice::Remote)
+        );
+        assert_eq!(
+            parse_divergent_timeline_choice("2"),
+            Some(DivergentTimelineChoice::Local)
+        );
+        assert_eq!(parse_divergent_timeline_choice(""), None);
+        assert_eq!(parse_divergent_timeline_choice("3"), None);
+    }
+
+    #[test]
+    fn downloaded_seal_outside_active_chain_is_not_a_history_join() {
+        let active_chain = vec!["local-head".to_string(), "common-base".to_string()];
+        assert!(pull_reached_local_ancestor("common-base", &active_chain));
+        assert!(!pull_reached_local_ancestor("downloaded-remote", &active_chain));
+    }
+
+    #[test]
+    fn file_diff_classifies_added_removed_changed_and_identical_files() {
+        let local = HashMap::from([
+            ("added.txt".to_string(), "hash-added".to_string()),
+            ("changed.txt".to_string(), "hash-new".to_string()),
+            ("same.txt".to_string(), "hash-same".to_string()),
+        ]);
+        let remote = HashMap::from([
+            ("changed.txt".to_string(), "sha-old".to_string()),
+            ("remote-only.txt".to_string(), "sha-remote".to_string()),
+            ("same.txt".to_string(), "sha-same".to_string()),
+        ]);
+        let cache = HashMap::from([("hash-same".to_string(), "sha-same".to_string())]);
+        assert_eq!(
+            classify_file_diff(&local, &remote, &cache),
+            vec![
+                ('+', "added.txt".to_string()),
+                ('~', "changed.txt".to_string()),
+                ('-', "remote-only.txt".to_string()),
+            ]
+        );
     }
 
     #[test]

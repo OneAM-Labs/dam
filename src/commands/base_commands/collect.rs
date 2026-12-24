@@ -185,28 +185,21 @@ pub fn run(
                 println!("  - {}", c);
             }
 
-            print!(
-                "\nBy default, these files will be EXCLUDED. Do you want to explicitly INCLUDE them anyway? (y/N): "
-            );
-            io::stdout().flush().unwrap();
-
-            let mut input = String::new();
-            io::stdin().read_line(&mut input).unwrap();
-
-            if input.trim().eq_ignore_ascii_case("y") {
+            if crate::prompts::confirm(
+                "\nBy default, these files will be EXCLUDED. Do you want to explicitly INCLUDE them anyway? (y/N): ",
+                false,
+                false,
+            ) {
                 items_to_collect.extend(conflicts);
                 println!("Files explicitly included for this collection run.");
             } else {
                 println!("Files excluded (Impurities prevailed for this run).");
             }
 
-            print!(
-                "\nWould you like to save a default conflict resolution preference to avoid this warning in the future? \nType 'p' (Purities win), 'i' (Impurities win), or 'n' (Neither, keep warning me): "
-            );
-            io::stdout().flush().unwrap();
-
             let mut pref_input = String::new();
-            io::stdin().read_line(&mut pref_input).unwrap();
+            print!("\nWould you like to save a default conflict resolution preference? Type 'p', 'i', or 'n': ");
+            let _ = io::stdout().flush();
+            let _ = crate::prompts::read_line(&mut pref_input);
             let pref = pref_input.trim().to_lowercase();
 
             if pref == "p" {
@@ -365,13 +358,7 @@ fn collect_single_file(path: &Path, item_list: &mut Vec<String>, rules: &mut Rul
         println!("'{}' matches an .impurities blocklist rule.", clean_path);
     }
 
-    print!("Do you want to explicitly include it anyway? (y/N): ");
-    io::stdout().flush().unwrap();
-
-    let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
-
-    if input.trim().eq_ignore_ascii_case("y") {
+    if crate::prompts::confirm("Do you want to explicitly include it anyway? (y/N): ", false, false) {
         item_list.push(clean_path);
         println!("File explicitly included for this collection run.");
     } else {
@@ -435,13 +422,11 @@ fn discover_items(
             if is_explicit_target && !path_str.is_empty() {
                 println!("\n[!] DIRECTORY RULE WARNING [!]");
                 println!("The targeted directory '{}' {}.", path_str, block_reason);
-                print!("Do you want to explicitly include it and scan its contents anyway? (y/N): ");
-                io::stdout().flush().unwrap();
-
-                let mut input = String::new();
-                io::stdin().read_line(&mut input).unwrap();
-
-                if !input.trim().eq_ignore_ascii_case("y") {
+                if !crate::prompts::confirm(
+                    "Do you want to explicitly include it and scan its contents anyway? (y/N): ",
+                    false,
+                    false,
+                ) {
                     println!("Directory excluded.");
                     return;
                 }

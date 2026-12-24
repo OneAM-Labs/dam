@@ -33,7 +33,7 @@ pub fn run(graph_flag: bool) {
         let path = format!(".dam/seals/{}.json", seal_id);
         if let Ok(content) = fs::read_to_string(&path) {
             if let Ok(seal) = serde_json::from_str::<Seal>(&content) {
-                println!("\n[{}] - {}", seal.id, seal.timestamp);
+                println!("\n[{}] - {}", seal.id, crate::commands::base_commands::settings::format_timestamp(&seal.timestamp));
                 
                 if !seal.parents.is_empty() {
                     println!("  Parents: {}", seal.parents.join(", "));
@@ -140,7 +140,7 @@ fn render_ascii_dag() {
             }
         }
 
-        let clean_time = seal.timestamp.replace("T", " ").split('.').next().unwrap_or(&seal.timestamp).to_string();
+        let clean_time = crate::commands::base_commands::settings::format_timestamp(&seal.timestamp);
         let branch_indicator = format!("[{}]", seal.stream);
         println!(
             "{} {} ({}) - {} \"{}\"",

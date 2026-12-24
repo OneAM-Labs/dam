@@ -82,7 +82,7 @@ DAM includes a built-in credential manager that can interface directly with:
 * The operating system's Keychain
 * A local AES-256-GCM encrypted vault
 
-Sensitive credentials are therefore managed by DAM rather than being stored as plaintext configuration values or environment variables.
+Sensitive credential values are managed by DAM rather than stored as plaintext configuration. Vault master passwords may be provided through a protected password-file path for server automation; avoid putting password values directly in environment variables.
 
 ### Release & Stable Version Management
 
@@ -94,7 +94,7 @@ DAM separates concerns into three distinct tracking systems:
 
 ### Git-Compatible Import & Clone
 
-Import projects directly from Git repositories or download `.dam` archives over HTTP/HTTPS, with full support for branching and Git-to-DAM conversions.
+Import projects directly from Git repositories or download `.dam` archives over HTTP/HTTPS, with full support for branching and Git-to-DAM conversions. Remote downloads have bounded time and size, use private temporary files, and Git cloning cannot invoke terminal credential prompts. `.seal` and `.zip` imports reject unsafe paths, links, special files, and archives exceeding the entry or expanded-size limits.
 
 ---
 
@@ -153,6 +153,19 @@ git clone <dam-repo-url>
 cd dam
 cargo install --path .
 ```
+
+To build an isolated, optimized release binary that is available from any directory without
+replacing an existing `dam` command, run:
+
+```bash
+bash scripts/dam-local
+```
+
+This installs `dam-local` under `~/.local/bin` and keeps its Cargo release artifacts under
+`~/.local/share/dam/local-release`. Add `~/.local/bin` to your `PATH` if needed; the installer
+prints a reminder when it is missing. You can run `dam-local` anywhere after installation. Override
+the install directory, command name, or isolated build-data directory with `DAM_LOCAL_BIN_DIR`,
+`DAM_LOCAL_BIN_NAME`, or `DAM_LOCAL_HOME` respectively.
 
 You can verify the installation and check for available CLI updates with:
 
@@ -370,6 +383,49 @@ Pull remote changes:
 dam sync --action pull
 ```
 
+Preview file-level differences without changing local or remote state:
+
+```bash
+dam sync --diff
+```
+
+DAM refuses a push when the remote branch has commits missing locally. Review with `--diff`, pull
+first, or explicitly replace remote history with `dam sync --action push --force`. A pull across
+divergent histories downloads remote seals but keeps the local active seal by default; use
+`dam sync --action pull --force` to select the remote history and force its workspace restore.
+The short action form works too: `dam sync -a push --force` or `dam sync -a pull --force`.
+
+For unattended servers, enable safe per-reservoir automation mode:
+
+```bash
+dam settings server_mode true
+```
+
+Or set `DAM_SERVER_MODE=1` for one invocation. Server mode disables all prompts, uses conservative
+refusals, emits structured JSON records for sync errors/conflicts, and exits nonzero when sync
+fails or is blocked. It never implies `--force`; destructive/non-fast-forward operations still
+require that explicit flag. Disable it with
+`dam settings server_mode false`.
+
+Timestamp metadata is always stored in UTC. Display it in your machine's local timezone (the
+default) or explicitly in UTC per reservoir:
+
+```bash
+dam settings time_display local
+dam settings time_display utc
+```
+
+This preference applies to seal lists and timelines, releases, stable versions, and archive
+inspection; it does not rewrite stored timestamps. The interactive settings dashboard also
+offers this option.
+
+If a package-manager update fails, `dam update` offers a separate, explicit fallback to remove
+the package-managed copy and install the checksum-verified binary under `~/.local/bin/dam`
+(Linux/macOS) or `%LOCALAPPDATA%\\Programs\\DAM\\dam.exe` (Windows). DAM stages and verifies
+the replacement before asking to uninstall, and leaves the package installation untouched if
+download, verification, staging, or confirmation fails. Add the user-local binary directory to
+your `PATH` if needed.
+
 Sync releases intelligently:
 
 ```bash
@@ -429,6 +485,30 @@ Create a credential interactively:
 dam creds create --alias github_token
 dam creds create --vault  # Force local encrypted vault
 ```
+
+In headless mode, DAM never prompts. Credential storage defaults to the encrypted vault and
+requires explicit alias/type plus an owner-only secret file. On Unix, restrict both files to
+`0600`. The vault password is supplied by a protected file path, not a command-line secret:
+
+```bash
+chmod 600 /run/secrets/dam-vault-password /run/secrets/github-token
+DAM_VAULT_PASSWORD_FILE=/run/secrets/dam-vault-password \
+    dam --no-input creds create --alias github-ci --type fine-grained \
+    --secret-file /run/secrets/github-token
+```
+
+For encrypted project archives, use `DAM_PROJECT_PASSWORD_FILE` pointing to an owner-only file.
+New encrypted payloads use a versioned stronger PBKDF2 setting; older archives remain readable.
+Project exports now exclude common secret files (`.env*`, private keys, common cloud credential
+files) regardless of the selected profile, and create private archive files without overwriting
+existing exports.
+
+Global automation options:
+
+* `--no-input` never waits for user input; confirmations default to safe refusal, and missing
+    required values produce a message instead of an interactive prompt.
+* `--yes` only approves confirmations explicitly designated safe by the command. It does not
+    bypass exact-name destruction checks, overwrite prompts, or untrusted setup-command consent.
 
 List and delete credentials:
 
@@ -545,7 +625,14 @@ Quickly apply seals without memorizing IDs:
 dam apply --latest
 dam apply --latest-global
 dam apply seal_001 --preview
+dam apply --release v1.0.0
+dam apply --latest-release --preview
+dam apply --stable v1.0.0 --stream main
+dam apply --latest-stable --stream main
 ```
+
+Release and stable selectors resolve to their recorded seal and use the same preview and
+overwrite safeguards as applying a seal directly. Stable selectors default to the active stream.
 
 ---
 

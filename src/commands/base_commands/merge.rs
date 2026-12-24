@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::Path;
-use std::io::{self, Read, Write};
+use std::io::Read;
 use serde::{Deserialize, Serialize};
 use flate2::read::ZlibDecoder;
 use crate::commands::seal::{Seal, FileEntry, run as run_seal};
@@ -203,12 +203,7 @@ fn apply_pending_merge() {
         println!("Applying this will overwrite conflicts with the target stream's default versions.");
     }
 
-    print!("\nApply and seal this merge into history? (y/N): ");
-    io::stdout().flush().unwrap();
-    let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
-
-    if !input.trim().eq_ignore_ascii_case("y") {
+    if !crate::prompts::confirm("\nApply and seal this merge into history? (y/N): ", false, false) {
         println!("Aborted.");
         return;
     }
