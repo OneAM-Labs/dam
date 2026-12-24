@@ -1,8 +1,8 @@
 # Changelog
 
-Release notes for DAM 0.7.0.
+Release notes for DAM 0.7.1.
 
-## DAM 0.7.0 — 2026-12-25
+## DAM 0.7.1 — 2026-12-25
 
 ### DAM rules and export profiles
 
