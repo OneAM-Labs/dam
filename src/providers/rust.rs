@@ -30,13 +30,26 @@ commands = [
 
 [profiles.full]
 description = "Full Admin Access"
-include = ["**/*"]
-exclude = [".git/**", "target/**", ".dam/**"]
+include = [
+    "**/*",
+]
+exclude = [
+    ".git/",
+    "target/",
+    ".dam/",
+]
 
 [profiles.contributor]
 description = "Contributor Access (No secrets)"
-include = ["**/*"]
-exclude = [".git/**", "target/**", ".dam/**", "**/*.env"]
+include = [
+    "**/*",
+]
+exclude = [
+    ".git/",
+    "target/",
+    ".dam/",
+    "**/*.env",
+]
 
 streams = ["main"]
 releases = []

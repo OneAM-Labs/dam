@@ -34,15 +34,29 @@ commands = [
 
 [profiles.full]
 description = "Full Admin Access"
-include = ["**/*"]
-exclude = [".git/**", "build/**", ".dart_tool/**", ".dam/**"]
+include = [
+    "**/*",
+]
+exclude = [
+    ".git/",
+    "build/",
+    ".dart_tool/",
+    ".dam/",
+]
 
 [profiles.contributor]
 description = "Contributor Access (No env files or key stores)"
-include = ["**/*"]
+include = [
+    "**/*",
+]
 exclude = [
-    ".git/**", "build/**", ".dart_tool/**", ".dam/**",
-    "**/*.env", "**/key.properties", "android/app/*.jks"
+    ".git/",
+    "build/",
+    ".dart_tool/",
+    ".dam/",
+    "**/*.env",
+    "**/key.properties",
+    "android/app/*.jks",
 ]
 
 streams = ["main"]

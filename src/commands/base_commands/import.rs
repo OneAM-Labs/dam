@@ -587,7 +587,42 @@ fn convert_git_repo_to_dam(repo_dir: &Path) -> io::Result<()> {
         .args(["checkout", "-q", &current_stream])
         .status();
 
+    if let Err(error) = ensure_imported_dam_toml(repo_dir) {
+        eprintln!("Warning: could not generate dam.toml for imported Git repository: {}", error);
+    }
+
     Ok(())
+}
+
+fn infer_project_provider(repo_dir: &Path) -> &'static str {
+    if repo_dir.join("pubspec.yaml").is_file() {
+        "flutter"
+    } else if repo_dir.join("firebase.json").is_file() {
+        "firebase"
+    } else if repo_dir.join("Cargo.toml").is_file() {
+        "rust"
+    } else if repo_dir.join("package.json").is_file() {
+        "js"
+    } else if repo_dir.join("pyproject.toml").is_file() || repo_dir.join("requirements.txt").is_file() {
+        "python"
+    } else {
+        "custom"
+    }
+}
+
+fn ensure_imported_dam_toml(repo_dir: &Path) -> io::Result<()> {
+    let path = repo_dir.join("dam.toml");
+    if path.exists() {
+        return Ok(());
+    }
+    let project_name = repo_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("imported-project");
+    let provider_name = infer_project_provider(repo_dir);
+    let contents = crate::providers::get_provider(provider_name).default_toml(project_name);
+    fs::write(path, contents)
 }
 
 fn write_json_file<T: serde::Serialize>(path: &Path, value: &T) -> io::Result<()> {
@@ -837,6 +872,9 @@ overwrite_check_exclude = []
         goals: vec![],
         notes: None,
         latest_seal: Some(seal_id.clone()),
+        last_synced_at: None,
+        last_sync_action: None,
+        last_sync_remote: None,
     };
 
     write_json_file(&stream_path, &stream_meta)?;
@@ -937,6 +975,21 @@ mod tests {
         assert_eq!(git_repo_name_from_url("https://example.com/team/project.git"), "project");
         assert_eq!(git_repo_name_from_url("git@example.com:team/project.git"), "project");
         assert_eq!(git_repo_name_from_url("https://example.com/team/project?.git"), "imported-repo");
+    }
+
+    #[test]
+    fn git_import_generates_missing_project_manifest_without_overwriting_existing_one() {
+        let root = create_private_temp_dir().unwrap();
+        fs::write(root.join("package.json"), "{}\n").unwrap();
+        assert_eq!(infer_project_provider(&root), "js");
+        ensure_imported_dam_toml(&root).unwrap();
+        let generated = fs::read_to_string(root.join("dam.toml")).unwrap();
+        assert!(generated.contains("provider = \"js\""));
+
+        fs::write(root.join("dam.toml"), "custom project configuration\n").unwrap();
+        ensure_imported_dam_toml(&root).unwrap();
+        assert_eq!(fs::read_to_string(root.join("dam.toml")).unwrap(), "custom project configuration\n");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

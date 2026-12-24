@@ -2,7 +2,7 @@
 
 **DAM** is a modern developer platform and command-line tool for tracking, snapshotting, and restoring the state of your projects over time. Created by **oneam**, DAM is written primarily in Rust.
 
-> ⚠️ **Project Status: Active Development (Alpha)**
+> **Current release: DAM 0.7.0** — the project remains under active development.
 >
 > DAM is currently in active development. The architecture, command-line interface, and internal APIs continue to evolve. v0.6.0 represents a major step forward with enhanced project sharing, release management, and Git interoperability.
 
@@ -191,6 +191,10 @@ makepkg -si
 
 ## 7. Basic Usage
 
+For a complete reference covering every top-level command, subcommand, option, default, and
+safety behavior, see the [DAM Command Reference](COMMANDS.md). You can also run `dam --help` or
+`dam <command> --help` for help from your installed version.
+
 The following workflow demonstrates a standard DAM project lifecycle:
 
 1. Initialize a reservoir
@@ -270,7 +274,11 @@ View recent seals:
 
 ```bash
 dam seal --list 5
+dam seal --list-global 10
 ```
+
+`--list` is limited to the active stream; `--list-global` shows the newest seals across streams,
+including each seal's stream name.
 
 ---
 
@@ -282,7 +290,34 @@ View the project's historical timeline:
 dam timeline --graph
 ```
 
-The `--graph` option displays history as an ASCII topological graph.
+The graph defaults to `main` and the active stream. Use modes and filters to keep it readable:
+
+```bash
+dam timeline --graph --mode lanes --limit 30
+dam timeline --graph --mode compact --stream main --limit 20
+dam timeline --graph --mode full --all --limit 50
+dam timeline --limit 10 --since 2026-12-01
+```
+
+`lanes` gives one stream lane per line, `compact` gives a minimal newest-first table, and `full`
+shows parent, merge, divergence, broken-parent, and cycle detail. Normal `dam timeline` output is
+compact and limited to 20 seals by default.
+
+Inspect the reservoir and workspace with richer detail:
+
+```bash
+dam inspect
+dam inspect --full --limit 50
+dam inspect --tracked
+dam inspect --ignored
+dam inspect --files
+dam inspect --rules
+dam inspect --archive ./PROJECT.dam --limit 50
+dam inspect ./PROJECT.dam
+```
+
+`--full` combines the latest-seal file list, ignored files, workspace inventory, nested rule counts,
+and regular staged/workspace file views. `--limit` controls how many detailed paths are printed.
 
 ---
 
@@ -347,8 +382,8 @@ dam releases inspect --latest
 Stable versions mark long-lived or release-ready branches:
 
 ```bash
-dam stable assign main v1.0.0 --latest
-dam stable assign development v1.0.0-beta1 --description "Next release candidate"
+dam stable assign v1.0.0 --stream main --latest
+dam stable assign v1.0.0-beta1 --stream development --description "Next release candidate"
 ```
 
 List and inspect stable versions:
@@ -394,6 +429,19 @@ first, or explicitly replace remote history with `dam sync --action push --force
 divergent histories downloads remote seals but keeps the local active seal by default; use
 `dam sync --action pull --force` to select the remote history and force its workspace restore.
 The short action form works too: `dam sync -a push --force` or `dam sync -a pull --force`.
+
+DAM maintains a per-user reservoir list. Refresh and display it with `dam reservoirs`; this scans
+the current directory through a maximum depth of two and removes stale entries. To sync across the
+known list, use `dam sync-reservoirs`. It prompts for reservoir selection and syncs only `main` by
+default (independent of `dam sync --all`, which refers to streams inside one reservoir). Failures
+are logged while the batch continues. Use `--all` for noninteractive selection and
+`--stop-on-error` to stop after the first failed sync:
+
+```bash
+dam reservoirs
+dam sync-reservoirs
+dam sync-reservoirs --all --action pull --stop-on-error
+```
 
 For unattended servers, enable safe per-reservoir automation mode:
 
@@ -464,7 +512,24 @@ dam pr list
 
 When pulling remote changes through operations such as `dam apply` or `dam pr checkout`, DAM verifies the hashes of files in the working directory against the latest Seal.
 
-If unsealed modifications are detected, the operation is halted to protect local work from being accidentally overwritten.
+If unsealed modifications are detected, the operation stops or asks for explicit confirmation before writing. If confirmation is granted, DAM creates a private emergency backup before replacing existing files. The backup stores each original file as compressed, SHA-256-verified data under `.dam/emergency_backups/`. The same protection applies to merge application and project archive merges.
+
+DAM retains at most 10 emergency backups by default. Change or disable the cap with:
+
+```bash
+dam settings emergency_backup_limit 10
+dam settings emergency_backup_limit 0
+```
+
+List, preview, or restore an emergency backup:
+
+```bash
+dam recover --list
+dam recover BACKUP_ID --preview
+dam recover BACKUP_ID
+```
+
+Recovery validates every backup object and path before writing, asks for confirmation, and creates a second emergency backup of the current files before restoring. Recovery is cancelled if that second backup cannot be created.
 
 ---
 
@@ -500,8 +565,8 @@ DAM_VAULT_PASSWORD_FILE=/run/secrets/dam-vault-password \
 For encrypted project archives, use `DAM_PROJECT_PASSWORD_FILE` pointing to an owner-only file.
 New encrypted payloads use a versioned stronger PBKDF2 setting; older archives remain readable.
 Project exports now exclude common secret files (`.env*`, private keys, common cloud credential
-files) regardless of the selected profile, and create private archive files without overwriting
-existing exports.
+files) regardless of the selected profile. A new archive is written to a private temporary file
+and atomically replaces an existing export only after it is complete.
 
 Global automation options:
 
@@ -550,13 +615,26 @@ commands = [
 
 [profiles.full]
 description = "Full Admin Access"
-include = ["**/*"]
-exclude = [".git/**", "build/**", ".dart_tool/**"]
+include = [
+    "**/*",
+]
+exclude = [
+    ".git/",
+    "build/",
+    ".dart_tool/",
+]
 
 [profiles.contributor]
 description = "Contributor Access"
-include = ["**/*"]
-exclude = [".git/**", "build/**", ".dart_tool/**", "**/*.env"]
+include = [
+    "**/*",
+]
+exclude = [
+    ".git/",
+    "build/",
+    ".dart_tool/",
+    "**/*.env",
+]
 
 streams = ["main", "develop"]
 releases = ["v1.0.0", "v1.1.0"]
@@ -582,9 +660,22 @@ dam export project my-app --profile contributor
 
 This packages:
 * All project files matching the profile
-* `dam.toml` with setup and export configuration
-* Pre-assigned releases and stable versions
-* Metadata and compression
+* `dam.toml` with setup and export configuration (always included, even if profile rules omit it)
+* Selected stream metadata, profile-matching seals and their referenced objects, releases, stable versions, and the active stream pointer
+* Portable `.dam/config.toml` settings, including reservoir name, GitHub repository target, encryption policy, and rule-conflict preferences
+* Metadata and lossless Zstandard compression (versioned archive metadata allows older gzip archives to remain importable)
+
+Machine-local or user-preference settings are not carried into project archives: credential aliases,
+server mode, display timezone, overwrite-safety overrides, and nested-warning preferences are
+omitted. Credentials themselves live in the user's global credential store and are never exported.
+When imported into an existing reservoir, portable settings are merged while its local credentials,
+active stream, staging area, and safety preferences are retained. Older archives without `dam.toml`
+or portable reservoir settings receive a generated provider-based project config and a default
+reservoir config on import.
+
+Export writes a complete replacement archive beside the requested destination, then atomically
+replaces an older `PROJECT.dam`. The existing archive is excluded from the new payload, so it is
+never recursively zipped into itself.
 
 #### Import a Project
 
@@ -642,21 +733,33 @@ overwrite safeguards as applying a seal directly. Stable selectors default to th
 >
 > DAM's merge functionality is currently experimental and should not be considered ready for production workflows.
 
-DAM includes an experimental three-way conflict resolution engine designed to combine divergent Streams based on their closest common ancestor.
+DAM merges the **current stream into the destination you name**. For example, `dam merge into release` means the active stream flows into `release`; DAM prints that direction before calculating the proposal. It does not change project files until approval. Review shows changed filenames first; select a file number to see its current-stream and final-proposal diffs. Filenames stay hidden while reviewing diffs until you enter `list` (or `l`) to show them again. Use `e <number>` to edit a proposal with `$VISUAL`/`$EDITOR`, `r <file-number> target|current` to resolve a conflict, `a` to approve, or `q` to leave the proposal pending. On approval, DAM updates and activates the destination stream while preserving pre-existing staged work.
+
+`dam merge into release --diff` lists changed filenames without printing their contents or saving a pending proposal. A regular review stores reusable artifacts under `.dam/merge_workspace/current`: `manifest.json` describes the direction, seal IDs, changed paths and conflict state; `files.txt` lists changes; `diffs/` contains separate diffs; and `proposal/` contains proposed files. Other tools can consume the JSON manifest rather than scraping terminal output. Choose a policy of `ask` (default), `keep-target` (destination wins), or `prefer-current` (current stream wins); `keep-current` and `prefer-incoming` remain aliases. Server mode refuses any conflicting merge.
+
+Existing sparse seals do not encode file-deletion tombstones, so the merge engine cannot infer deletions from older history. Review deletions manually; this feature remains experimental.
+
+If you want to discard saved review files without touching project files or seal history, run
+`dam drain merge_workspace`. DAM asks for confirmation and refuses the destructive cleanup in
+server/no-input mode.
 
 Example:
 
 ```bash
-dam merge feature-login --apply
+dam merge into release --diff
+dam merge into release --policy ask
+dam merge review
 ```
 
 ---
 
 ## 9. Configuration & Rule Files
 
-DAM uses rule files to strictly control what `dam collect` is allowed to collect.
-
-These files can be placed throughout the project tree.
+DAM has two related rule systems: `.purities`/`.impurities` control `dam collect`, while
+`include`/`exclude` arrays in `dam.toml` control which files are packaged by project export.
+Both accept Git-ignore-style patterns. Use forward slashes (`/`) in patterns on every platform.
+Rule files are plain text with one pattern per line; TOML arrays are formatted one quoted pattern
+per line for readability. Blank lines and comment lines beginning with `#` are ignored.
 
 ### `.purities`
 
@@ -667,11 +770,16 @@ A file must match an applicable purity rule to be eligible for collection.
 Example:
 
 ```text
-src/**
+src/
 README.md
 pubspec.yaml
 analysis_options.yaml
+!src/generated/
 ```
+
+Positive patterns allow matching paths; a later `!` pattern cancels an earlier match within the
+same rule file. Thus this example allows paths under `src/`, but removes `src/generated/` from that
+allowlist. A file must finish with an allow match when any purity rules apply.
 
 ---
 
@@ -686,13 +794,78 @@ Example:
 ```text
 build/
 .env
-.dart_tool/
 *.log
+**/*.secret
+!build/keep.txt
 ```
 
-Impurity rules inherit downwards through the project tree, allowing exclusions to be defined at the appropriate level.
+An impurity match blocks collection; a later `!` pattern cancels an earlier block in that same
+file. Rules in a nested `.purities` or `.impurities` apply relative to the directory containing
+that file and inherit into its descendants. A nested rule can override a matching parent rule of
+the same type. Purities and impurities remain separate DAM rule sets: if a path matches both, DAM's
+existing conflict policy still applies (default prompt and exclude, or the configured/CLI
+`purities` or `impurities` priority). A negation in one file does not turn into a match in the
+other file.
 
-Together, `.purities` and `.impurities` provide deterministic control over which project files become part of a Collection.
+### Pattern format (Git-ignore compatible)
+
+Patterns follow the familiar `.gitignore` syntax:
+
+| Pattern | Meaning |
+| --- | --- |
+| `*.log` | Match this filename at any depth. |
+| `build/` | Match a directory named `build` and everything beneath it. A trailing slash makes the pattern directory-only. |
+| `/README.md` | Match only `README.md` at the rule file's directory root. |
+| `docs/*.md` | Match Markdown files directly under `docs/`, not in deeper subdirectories. |
+| `docs/**/*.md` | Match Markdown files at any depth under `docs/`. |
+| `**/secrets/*.key` | Match `.key` files in any directory named `secrets`. |
+| `file?.txt` | `?` matches one character; bracket expressions such as `[ab].txt` match a character set. |
+| `\#literal` or `\!important` | Escape a leading `#` or `!` when it should be treated literally. |
+| `!keep.txt` | Negate an earlier matching pattern in the same rule file or array. |
+
+Without a slash, wildcard patterns such as `*.log` can match at any directory level. Literal
+names containing no wildcard or slash, such as `src/` or `README.md`, are anchored to the directory
+containing the rule file. Thus a root `.purities` with `src/` selects only the root `src/` directory,
+while `**/src/**` explicitly selects `src` directories at any depth. A slash makes the remaining
+pattern relative to the project root for `dam.toml` profile arrays or to the directory containing
+the individual `.purities`/`.impurities` file. Leading `/` explicitly anchors it there. `**` spans
+zero or more directory levels. These are Git-ignore-style globs, not regular expressions; shell
+brace expansion and Git's repository-specific index/ignore behavior are not applied.
+
+Negations are order-sensitive: put a negation after the rule it re-includes. For example, use
+`build/` followed by `!build/keep.txt` to retain that file. DAM scans paths for collection and
+export, so the re-included path can be selected even when its parent directory has an exclusion.
+
+### `dam.toml` export profiles
+
+Each profile's `include` array is an allowlist: a path must match at least one include rule. Its
+`exclude` array is then applied as a blocklist; an exclude match removes the path unless a later
+negation in that same array re-includes it. DAM's built-in sensitive-file exclusions (such as
+`.env` files and private keys) remain in force even if a profile attempts to include those paths.
+
+```toml
+[profiles.contributor]
+description = "Source and docs only"
+include = [
+    "src/",
+    "docs/**/*.md",
+    "README.md",
+    "Cargo.toml",
+    "Cargo.lock",
+]
+exclude = [
+    "src/generated/",
+    "**/*.secret",
+    "!src/generated/checked-in-schema.rs",
+]
+```
+
+Directory patterns such as `src/` include all files below that directory. A file pattern such as
+`README.md` includes only the matching path, while `**/*.md` includes Markdown files at any depth.
+Separate profiles can define different sets for full, contributor, or other export audiences.
+
+Together, DAM's allowlists, blocklists, ordered negations, and unchanged conflict controls give
+deterministic control over collected and exported project files.
 
 ---
 

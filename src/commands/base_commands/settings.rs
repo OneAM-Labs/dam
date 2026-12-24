@@ -39,6 +39,7 @@ fn display_all_settings(content: &str) {
     println!("github_cred_alias                  = \"{}\"", get_toml_val(content, "github_cred_alias").unwrap_or_default());
     println!("disable_overwrite_check            = {}", get_toml_val(content, "disable_overwrite_check").unwrap_or_else(|| "false".to_string()));
     println!("overwrite_check_exclude            = {}", get_toml_val(content, "overwrite_check_exclude").unwrap_or_default());
+    println!("emergency_backup_limit             = {}", get_toml_val(content, "emergency_backup_limit").unwrap_or_else(|| "10".to_string()));
     println!("server_mode                        = {}", get_toml_val(content, "server_mode").unwrap_or_else(|| "false".to_string()));
     println!("time_display                       = {}", get_toml_val(content, "time_display").unwrap_or_else(|| "local".to_string()));
     println!("\n* Tip: To edit a setting, run: ");
@@ -153,6 +154,7 @@ fn update_single_setting(content: &str, key: &str, value: &str) {
         "overwrite_check_exclude" => ("overwrite_check_exclude", true),
         "server_mode" | "server" => ("server_mode", false),
         "time_display" | "timezone" | "time_zone" => ("time_display", true),
+        "emergency_backup_limit" | "backup_limit" => ("emergency_backup_limit", false),
         _ => {
             println!("Error: Unsupported setting key '{}'.", key);
             return;
@@ -160,7 +162,17 @@ fn update_single_setting(content: &str, key: &str, value: &str) {
     };
 
     if !is_string && value != "true" && value != "false" {
-        println!("Error: Value must be 'true' or 'false'. Received '{}'.", value);
+        if clean_key == "emergency_backup_limit" {
+            let Ok(limit) = value.parse::<usize>() else {
+                println!("Error: emergency_backup_limit must be a non-negative integer.");
+                return;
+            };
+            let updated_config = set_toml_val(content, clean_key, &limit.to_string(), false);
+            fs::write(CONFIG_PATH, updated_config).unwrap();
+            println!("Updated setting: {} = {}", clean_key, limit);
+            return;
+        }
+         println!("Error: Value must be 'true' or 'false'. Received '{}'.", value);
         return;
     }
 
@@ -197,6 +209,7 @@ fn read_single_setting(content: &str, key: &str) {
         "overwrite_check_exclude" => "overwrite_check_exclude",
         "server_mode" | "server" => "server_mode",
         "time_display" | "timezone" | "time_zone" => "time_display",
+        "emergency_backup_limit" | "backup_limit" => "emergency_backup_limit",
         _ => {
             println!("Error: Unsupported setting key '{}'.", key);
             return;
@@ -223,6 +236,7 @@ fn interactive_menu(mut content: String) {
         let current_overwrite_exclude = get_toml_val(&content, "overwrite_check_exclude").unwrap_or_else(|| "".to_string());
         let current_server_mode = get_toml_val(&content, "server_mode").unwrap_or_else(|| "false".to_string());
         let current_time_display = get_toml_val(&content, "time_display").unwrap_or_else(|| "local".to_string());
+        let current_backup_limit = get_toml_val(&content, "emergency_backup_limit").unwrap_or_else(|| "10".to_string());
 
         println!("\n=======================================================");
         println!("             DAM CONFIGURATION DASHBOARD               ");
@@ -238,9 +252,10 @@ fn interactive_menu(mut content: String) {
         println!(" 9. Overwrite Check Exclude Paths    : {}", if current_overwrite_exclude.is_empty() { "[None]" } else { &current_overwrite_exclude });
         println!("10. Server Automation Mode         : {}", current_server_mode);
         println!("11. Timestamp Display (local/utc)   : {}", current_time_display);
-        println!("12. Save and Exit");
+        println!("12. Emergency Backup Retention Limit : {}", current_backup_limit);
+        println!("13. Save and Exit");
         println!("=======================================================");
-        print!("Choose option (1-12): ");
+        print!("Choose option (1-13): ");
         io::stdout().flush().unwrap();
 
         let mut choice = String::new();
@@ -342,7 +357,24 @@ fn interactive_menu(mut content: String) {
                     _ => println!("No change; enter 'local' or 'utc'."),
                 }
             }
-            "12" | "" => {
+            "12" => {
+                print!("Enter new emergency backup retention limit (default is 10, 0 to disable): ");
+                io::stdout().flush().unwrap();
+                let mut next_limit = String::new();
+                let _ = crate::prompts::read_line(&mut next_limit);
+                let trimmed = next_limit.trim();
+                if trimmed.is_empty() {
+                    content = set_toml_val(&content, "emergency_backup_limit", "10", false);
+                } else {
+                    if let Ok(limit) = trimmed.parse::<usize>() {
+                    content = set_toml_val(&content, "emergency_backup_limit", &limit.to_string(), false);
+                    println!("Emergency backup retention limit set to {limit} (0 disables backups).");
+                } else {
+                    println!("Invalid limit; enter a non-negative integer or press Enter for 10.");
+                }
+                }
+            }
+            "13" | "" => {
                 fs::write(CONFIG_PATH, &content).unwrap();
                 println!("Changes successfully committed to config.toml!");
                 break;

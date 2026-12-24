@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
     about = "DAM - Project Continuity Platform."
 )]
 #[command(
-    after_help = "Run `dam <COMMAND> --help` for detailed information on a specific command."
+    after_help = "Run `dam <COMMAND> --help` for detailed command information.\n\nProject: https://github.com/OneAM-Labs/dam\nReport crashes, bugs, and feature requests: https://github.com/OneAM-Labs/dam/issues"
 )]
 pub struct Cli {
     /// Never prompt; use conservative defaults and fail when a required value is missing.
@@ -56,15 +56,39 @@ pub enum Commands {
     /// If you use the --rules flag, it transforms into a debugging tool for your rule engine,
     /// mapping out exactly where all .purities (allowlists) and .impurities (blocklists)
     /// are located in your project directory tree.
+    /// Use --archive FILE or an optional TARGET ending in .dam to inspect exported project metadata,
+    /// portable repository settings, setup commands, included streams, seals, releases, stable versions,
+    /// and packaged project files.
     ///
     /// EXAMPLES:
     ///   dam inspect          # View current stream and staged files
     ///   dam inspect --rules  # Scan and display the tree of all rule files in the workspace
-    Inspect { 
+    ///   dam inspect --archive PROJECT.dam  # Inspect a portable DAM archive
+    ///   dam inspect --full --limit 50  # Show all workspace and reservoir detail views
+     Inspect { 
+        /// Scan and display .purities/.impurities rule files and pattern counts.
         #[arg(long)]
         rules: bool,
+        /// Show tracked files from staging and the active stream's latest seal.
+        #[arg(long)]
+        tracked: bool,
+        /// Show workspace files ignored by .impurities rules.
+        #[arg(long)]
+        ignored: bool,
+        /// Show a workspace file inventory.
+        #[arg(long)]
+        files: bool,
+        /// Show every enriched inspect section.
+        #[arg(long)]
+        full: bool,
+        /// Maximum file paths shown in detailed inspect sections.
+        #[arg(long, value_name = "N", default_value = "100")]
+        limit: usize,
         /// Optional path to a .dam file to inspect
         target: Option<String>,
+        /// Inspect an exported .dam archive explicitly.
+        #[arg(long, value_name = "FILE", conflicts_with = "target")]
+        archive: Option<String>,
     },
 
     /// Drain a specific section (like the staging area) to clear its contents.
@@ -74,9 +98,10 @@ pub enum Commands {
     /// affecting your actual workspace files or historical seals.
     ///
     /// EXAMPLES:
-    ///   dam drain collection  # Empties the current staging area
+    ///   dam drain collection       # Empties the current staging area
+    ///   dam drain merge_workspace  # Confirm before deleting saved merge-review files
     Drain {
-        /// What targeting section to drain (e.g., 'collection' to empty staged files).
+        /// Target to clear: 'collection' or 'merge_workspace'. The latter requires interactive confirmation.
         target: String,
     },
 
@@ -136,18 +161,23 @@ pub enum Commands {
     ///
     /// A Seal is the equivalent of a "commit". It takes everything currently in the staging
     /// area, hashes the contents, and saves it permanently to the timeline.
-    /// Alternatively, use --list to view your most recent seals.
+    /// Alternatively, use --list to view this stream's seals or --list-global to view all seals.
     ///
     /// EXAMPLES:
     ///   dam seal "Added user authentication"  # Create a new seal with a message
     ///   dam seal --list 5                     # View the 5 most recent seals
+    ///   dam seal --list-global 10             # View the 10 newest seals across streams
     Seal {
-        /// The descriptive message for the new seal. Required unless using --list.
+        /// The descriptive message for the new seal. Required unless using a list option.
         message: Option<String>,
 
         /// List the last N seals with their timestamps, hashes, and descriptions.
         #[arg(long, short)]
         list: Option<usize>,
+
+        /// List the N newest seals across streams in timestamp order.
+        #[arg(long, value_name = "N", conflicts_with_all = ["list", "message"])]
+        list_global: Option<usize>,
     },
 
     /// View the chronological flow of historical seals.
@@ -156,11 +186,35 @@ pub enum Commands {
     ///
     /// EXAMPLES:
     ///   dam timeline  # Print the full history log
+    ///   dam timeline --limit 10
+    ///   dam timeline --graph --mode lanes --limit 30
+    ///   dam timeline --graph --mode compact --stream main --limit 20
+    ///   dam timeline --graph --mode full --all --limit 50
     /// View the chronological flow of historical seals.
     Timeline {
         /// Display a graphical representation of seals, branches, and merges.
         #[arg(long, short)]
         graph: bool,
+
+        /// Graph mode: lanes (default), compact, or full.
+        #[arg(long, value_name = "MODE", value_parser = ["lanes", "compact", "full"])]
+        mode: Option<String>,
+
+        /// Maximum number of seals shown (newest first).
+        #[arg(long, short = 'n', value_name = "N")]
+        limit: Option<usize>,
+
+        /// Only show seals at or after this RFC3339 timestamp or YYYY-MM-DD date.
+        #[arg(long, value_name = "TIME")]
+        since: Option<String>,
+
+        /// Select one stream lane. Repeat for multiple streams.
+        #[arg(long, value_name = "STREAM")]
+        stream: Vec<String>,
+
+        /// Include every stream instead of the default main/current-stream view.
+        #[arg(long)]
+        all: bool,
     },
 
     /// Manage development streams (branches) in your reservoir.
@@ -236,17 +290,15 @@ pub enum Commands {
         stream: Option<String>,
     },
 
-    /// Merge another stream's seals into the current active stream.
+    /// Merge the current stream into another stream, reviewing file changes before approval.
     ///
-    /// By default, evaluates conflicts and registers a pending merge seal.
-    /// Run with --apply to review and write changes to the workspace.
+    /// EXAMPLES:
+    ///   dam merge into release --diff              # List changed files without showing diffs
+    ///   dam merge into release                     # Review current stream into release
+    ///   dam merge review                            # Reopen a saved proposal
     Merge {
-        /// The source stream name to merge from (required unless --apply is set).
-        source: Option<String>,
-
-        /// Interactive confirmation to apply a previously calculated pending merge.
-        #[arg(long, short)]
-        apply: bool,
+        #[command(subcommand)]
+        command: MergeCommands,
     },
 
     /// Export an existing seal into shareable archive formats.
@@ -310,7 +362,7 @@ pub enum Commands {
     },
     /// Push, pull and sync seal history, stream metadata, and file objects to/from a cloud platform.
     Sync {
-        /// Stream to sync. If omitted, syncs all eligible streams interactively.
+        /// Stream to sync. If omitted, syncs the active stream.
         stream: Option<String>,
 
         /// Action to perform: 'push' or 'pull'. If omitted, interactive diff runs.
@@ -342,11 +394,53 @@ pub enum Commands {
         clone: Option<String>,
     },
 
+    /// Sync selected reservoirs from DAM's refreshed global reservoir list.
+    SyncReservoirs {
+        /// Select every registered reservoir without prompting.
+        #[arg(long)]
+        all: bool,
+
+        /// Stream to sync in every reservoir. Defaults to 'main'.
+        #[arg(long, value_name = "STREAM", default_value = "main")]
+        stream: String,
+
+        /// Action to perform in each reservoir: 'push' or 'pull'. If omitted, sync uses its interactive diff flow.
+        #[arg(long, short)]
+        action: Option<String>,
+
+        /// Cloud platform to use for each reservoir. Defaults to 'github'.
+        #[arg(long, short)]
+        platform: Option<String>,
+
+        /// Explicitly allow non-fast-forward pushes or remote-history selection on pull.
+        #[arg(long, short)]
+        force: bool,
+
+        /// Show read-only file-level diffs in each reservoir.
+        #[arg(long)]
+        diff: bool,
+
+        /// Show detailed sync actions and error details.
+        #[arg(long)]
+        verbose: bool,
+
+        /// Stop after the first reservoir whose sync fails.
+        #[arg(long)]
+        stop_on_error: bool,
+    },
+
+    /// Refresh and list all known DAM reservoirs across visited directories.
+    Reservoirs,
+
     /// Check for CLI updates and view the latest release details.
     ///
     /// This will manually fetch the latest version from the DAM update server and
     /// compare it against your local version.
-    Update,
+    Update {
+        /// Show release notes and what the update would do, without installing anything.
+        #[arg(long)]
+        notes: bool,
+    },
 
     /// List open pull requests, or check one out into its own local stream.
     ///
@@ -395,6 +489,40 @@ pub enum Commands {
         #[command(subcommand)]
         command: Option<StableCommands>,
     },
+
+    /// List and restore automatic emergency backups made before file overwrites.
+    Recover {
+        /// Backup ID to restore. If omitted, use --list to see available backups.
+        backup_id: Option<String>,
+
+        /// List available emergency backups.
+        #[arg(long, short, conflicts_with = "backup_id")]
+        list: bool,
+
+        /// Show the files that would be restored without changing them.
+        #[arg(long, short)]
+        preview: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum MergeCommands {
+    /// Merge the currently active stream into the selected target stream.
+    Into {
+        /// Target stream to merge the current stream into.
+        #[arg(value_name = "DESTINATION")]
+        target: String,
+
+        /// List changed files without opening a review or displaying file diffs.
+        #[arg(long)]
+        diff: bool,
+
+        /// Conflict policy: ask, keep-target, or prefer-current. Legacy spellings are accepted.
+        #[arg(long, value_name = "POLICY", value_parser = ["ask", "keep-target", "prefer-current", "keep-current", "prefer-incoming"])]
+        policy: Option<String>,
+    },
+    /// Reopen and finish reviewing a saved merge proposal.
+    Review,
 }
 #[derive(Subcommand)]
 pub enum StreamCommands {

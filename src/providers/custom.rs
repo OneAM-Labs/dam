@@ -27,13 +27,25 @@ commands = [
 
 [profiles.full]
 description = "Full Admin Access"
-include = ["**/*"]
-exclude = [".git/**", ".dam/**"]
+include = [
+    "**/*",
+]
+exclude = [
+    ".git/",
+    ".dam/",
+]
 
 [profiles.contributor]
 description = "Basic Contributor Access"
-include = ["**/*"]
-exclude = [".git/**", ".dam/**", "**/.env", "**/*.secret"]
+include = [
+    "**/*",
+]
+exclude = [
+    ".git/",
+    ".dam/",
+    "**/.env",
+    "**/*.secret",
+]
 
 # Helpful defaults so users know what sections are supported
 streams = ["main"]

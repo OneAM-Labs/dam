@@ -1,4 +1,5 @@
 use chrono::Utc;
+use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -154,19 +155,83 @@ pub fn list_seals(n: usize) {
         let path = format!(".dam/seals/{}.json", seal_id);
         if let Ok(content) = fs::read_to_string(&path) {
             if let Ok(seal) = serde_json::from_str::<Seal>(&content) {
-                let time = crate::commands::base_commands::settings::format_timestamp(&seal.timestamp);
-                let parent_info = if seal.parents.is_empty() {
-                    "root".to_string()
-                } else {
-                    seal.parents.join(", ")
-                };
-                println!("  {} | {} | parents: [{}] | \"{}\"", seal.id, time, parent_info, seal.message);
+                if seal.stream == current_stream {
+                    let time = crate::commands::base_commands::settings::format_timestamp(&seal.timestamp);
+                    let parent_info = if seal.parents.is_empty() {
+                        "root".to_string()
+                    } else {
+                        seal.parents.join(", ")
+                    };
+                    println!("  {} | {} | parents: [{}] | \"{}\"", seal.id, time, parent_info, seal.message);
+                    count += 1;
+                }
                 
                 // Traverse backwards through the primary parent
                 current_seal_id = seal.parents.get(0).cloned();
-                count += 1;
             } else { break; }
         } else { break; }
+    }
+    if count == 0 && n > 0 {
+        println!("No seals found in this stream.");
+    }
+    println!();
+}
+
+pub fn list_all_seals(limit: usize) {
+    let seals_dir = Path::new(".dam/seals");
+    if !seals_dir.is_dir() {
+        println!("No reservoir found or no seals exist yet.");
+        return;
+    }
+
+    let mut seals = Vec::new();
+    let Ok(entries) = fs::read_dir(seals_dir) else {
+        println!("Unable to read seal history.");
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(seal) = serde_json::from_str::<Seal>(&content) else {
+            continue;
+        };
+        let timestamp = DateTime::parse_from_rfc3339(&seal.timestamp).ok();
+        seals.push((timestamp, seal));
+    }
+
+    seals.sort_by(|(left_time, left_seal), (right_time, right_seal)| {
+        right_time
+            .cmp(left_time)
+            .then_with(|| left_seal.id.cmp(&right_seal.id))
+    });
+
+    if seals.is_empty() {
+        println!("No seals found.");
+        return;
+    }
+
+    if limit == 0 {
+        println!("No seals requested (limit is 0).");
+        return;
+    }
+
+    println!("\n--- Latest {} Seals Across Streams ---", limit);
+    for (_, seal) in seals.into_iter().take(limit) {
+        let time = crate::commands::base_commands::settings::format_timestamp(&seal.timestamp);
+        let parent_info = if seal.parents.is_empty() {
+            "root".to_string()
+        } else {
+            seal.parents.join(", ")
+        };
+        println!(
+            "  {} | {} | stream: '{}' | parents: [{}] | \"{}\"",
+            seal.id, time, seal.stream, parent_info, seal.message
+        );
     }
     println!();
 }

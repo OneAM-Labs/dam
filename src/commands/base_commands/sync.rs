@@ -237,6 +237,8 @@ pub fn run(
                     if let Err(e) = result {
                         report_sync_error("push", &s, e.as_ref());
                         succeeded = false;
+                    } else {
+                        crate::commands::stream::mark_synced(&s, "push", &provider_name);
                     }
                 }
                 "pull" => {
@@ -246,6 +248,7 @@ pub fn run(
                         report_sync_error("pull", &s, e.as_ref());
                         succeeded = false;
                     } else {
+                        crate::commands::stream::mark_synced(&s, "pull", &provider_name);
                         let current = crate::commands::stream::get_or_create_meta(&s).latest_seal;
                         if current != previous || force {
                             apply_workspace_if_current(&s, verbose, force);
@@ -297,6 +300,7 @@ pub fn run(
                             report_sync_error("pull", &s, e.as_ref());
                             succeeded = false;
                         } else {
+                            crate::commands::stream::mark_synced(&s, "pull", &provider_name);
                             let current = crate::commands::stream::get_or_create_meta(&s).latest_seal;
                             if current != previous || force {
                                 apply_workspace_if_current(&s, verbose, force);
@@ -322,6 +326,7 @@ pub fn run(
                             report_sync_error("push", &s, e.as_ref());
                             succeeded = false;
                         } else {
+                            crate::commands::stream::mark_synced(&s, "push", &provider_name);
                             verify_sync_status(&*provider, &s, verbose);
                         }
                     }
@@ -337,6 +342,7 @@ pub fn run(
                             report_sync_error("pull", &s, e.as_ref());
                             succeeded = false;
                         } else {
+                            crate::commands::stream::mark_synced(&s, "pull", &provider_name);
                             let current = crate::commands::stream::get_or_create_meta(&s).latest_seal;
                             if current != previous || force {
                                 apply_workspace_if_current(&s, verbose, force);

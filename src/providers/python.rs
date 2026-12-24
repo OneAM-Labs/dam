@@ -37,15 +37,31 @@ commands = [
 
 [profiles.full]
 description = "Full Admin Access"
-include = ["**/*"]
-exclude = [".git/**", "__pycache__/**", "venv/**", ".venv/**", ".dam/**"]
+include = [
+    "**/*",
+]
+exclude = [
+    ".git/",
+    "__pycache__/",
+    "venv/",
+    ".venv/",
+    ".dam/",
+]
 
 [profiles.contributor]
 description = "Contributor Access (No env files or private keys)"
-include = ["**/*"]
+include = [
+    "**/*",
+]
 exclude = [
-    ".git/**", "__pycache__/**", "venv/**", ".venv/**", ".dam/**",
-    "**/.env", "**/*.pem", "**/*.key"
+    ".git/",
+    "__pycache__/",
+    "venv/",
+    ".venv/",
+    ".dam/",
+    "**/.env",
+    "**/*.pem",
+    "**/*.key",
 ]
 
 streams = ["main"]

@@ -178,7 +178,41 @@ fn default_whats_new() -> String {
 // --- CACHE MANAGEMENT --- //
 
 fn get_cache_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local_app_data).join("DAM").join("update_cache.json");
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+            let cache_root = env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(home).join(".cache"));
+            return cache_root.join("dam").join("update_cache.json");
+        }
+    }
+
+    // Last-resort fallback for environments with no writable user-home variables.
     env::temp_dir().join("dam_cli_update_cache.json")
+}
+
+fn cache_is_fresh(cache: &UpdateCache, now: u64) -> bool {
+    now.saturating_sub(cache.last_checked) < 86400
+}
+
+fn refresh_cache_after_update(manifest: &UpdateManifest) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    save_cache(&UpdateCache {
+        last_checked: now,
+        last_notified: now,
+        manifest: Some(manifest.clone()),
+    });
 }
 
 fn load_cache() -> UpdateCache {
@@ -190,7 +224,18 @@ fn load_cache() -> UpdateCache {
 
 fn save_cache(cache: &UpdateCache) {
     if let Ok(json) = serde_json::to_string(cache) {
-        let _ = fs::write(get_cache_path(), json);
+        let path = get_cache_path();
+        if let Some(parent) = path.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _ = fs::write(path, json);
     }
 }
 
@@ -209,7 +254,7 @@ pub fn auto_check() {
         .unwrap_or_default()
         .as_secs();
 
-    if now.saturating_sub(cache.last_checked) >= 86400 {
+    if !cache_is_fresh(&cache, now) {
         if let Some(manifest) = fetch_manifest(Duration::from_secs(5)) {
             cache.last_checked = now;
             cache.manifest = Some(manifest);
@@ -245,7 +290,7 @@ pub fn auto_check() {
     }
 }
 
-pub fn run() {
+pub fn run(notes_only: bool) {
     cleanup_old_exe();
     println!("🔄 Checking for updates...");
 
@@ -268,6 +313,12 @@ pub fn run() {
     cache.manifest = Some(manifest.clone());
     save_cache(&cache);
 
+    if notes_only {
+        print_release_notes(&manifest);
+        println!("No update was installed. Run `dam update` when you are ready to choose an update method.");
+        return;
+    }
+
     if !is_newer_version(CURRENT_VERSION, &manifest.version) {
         println!("✅ DAM is up to date (v{}).", CURRENT_VERSION);
         return;
@@ -278,6 +329,30 @@ pub fn run() {
     // avoid immediately asking again if the installed version has not changed yet.
     cache.last_notified = now;
     save_cache(&cache);
+}
+
+fn print_release_notes(manifest: &UpdateManifest) {
+    let package_manager = detect_package_manager_install();
+    println!("{}", render_release_notes(manifest, package_manager));
+}
+
+fn render_release_notes(manifest: &UpdateManifest, package_manager: Option<PackageManager>) -> String {
+    let mut output = format!(
+        "\nDAM update information\n  Installed version : v{CURRENT_VERSION}\n  Available version : v{}\n  Priority          : {:?}\n\nWhat this update includes:\n{}\n\nFull release notes: {}\n\nWhat happens if you run `dam update`:\n",
+        manifest.version, manifest.urgency, manifest.description, manifest.whats_new_url
+    );
+    if let Some(pm) = package_manager {
+        output.push_str(&format!(
+            "  DAM will recommend the {} command: {}\n  No package-manager command runs without your confirmation.\n  Direct binary replacement is a separate explicit choice.\n",
+            pm.name(),
+            pm.display_command()
+        ));
+    } else {
+        output.push_str(
+            "  DAM will download the selected platform build, verify its SHA-256 checksum,\n  stage the executable, then request your approval before replacing the installed binary.\n",
+        );
+    }
+    output
 }
 
 /// Presents the appropriate update choice and runs the selected update method.
@@ -310,6 +385,7 @@ fn offer_update(manifest: &UpdateManifest) -> bool {
         match parse_package_update_choice(&input) {
             PackageUpdateChoice::PackageManager => {
                 if run_package_manager_update(pm) {
+                    refresh_cache_after_update(manifest);
                     true
                 } else {
                     offer_standalone_fallback(pm, manifest)
@@ -462,6 +538,7 @@ fn uninstall_and_install_standalone(pm: PackageManager, manifest: &UpdateManifes
     cleanup_update_payload(&archive, &extract_dir);
     println!("✅ Installed DAM v{} at {}", manifest.version, target.display());
     println!("   Ensure {} is in your PATH.", parent.display());
+    refresh_cache_after_update(manifest);
     true
 }
 
@@ -509,7 +586,7 @@ fn execute_update(manifest: &UpdateManifest) -> bool {
     };
     if apply_update(&new_bin) {
         println!("\n✨ Successfully updated to v{}! ✨", manifest.version);
-        let _ = fs::remove_file(get_cache_path());
+        refresh_cache_after_update(manifest);
         cleanup_update_payload(&archive, &extract_dir);
         if let Some(pm) = detect_package_manager_install() {
             refresh_package_manager_hashes(pm);
@@ -1028,10 +1105,40 @@ fn find_executable(dir: &Path, target_name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        PackageManager, PackageUpdateChoice, StandaloneFallbackChoice,
+        cache_is_fresh, UpdateCache,
+        render_release_notes, Downloads, PackageManager, PackageUpdateChoice, StandaloneFallbackChoice,
+        UpdateManifest, Urgency,
         parse_package_update_choice, parse_standalone_fallback_choice,
     };
 
+    #[test]
+    fn release_notes_explain_changes_and_update_behavior_without_installing() {
+        let manifest = UpdateManifest {
+            version: "0.7.0".into(),
+            urgency: Urgency::Medium,
+            description: "Review-first merges and safer workspace cleanup.".into(),
+            whats_new_url: "https://example.test/notes".into(),
+            downloads: Downloads { windows: None, linux: None },
+        };
+        let notes = render_release_notes(&manifest, None);
+        assert!(notes.contains("What this update includes"));
+        assert!(notes.contains("Review-first merges"));
+        assert!(notes.contains("SHA-256 checksum"));
+        assert!(notes.contains("https://example.test/notes"));
+        assert!(notes.contains("approval"));
+        let managed = render_release_notes(&manifest, Some(PackageManager::Apt));
+        assert!(managed.contains("sudo apt update && sudo apt install --only-upgrade dam"));
+        assert!(managed.contains("without your confirmation"));
+    }
+
+    #[test]
+    fn update_cache_expired_after_24_hours() {
+        let now = 200_000;
+        let fresh = UpdateCache { last_checked: now - 86_399, ..Default::default() };
+        let stale = UpdateCache { last_checked: now - 86_400, ..Default::default() };
+        assert!(cache_is_fresh(&fresh, now));
+        assert!(!cache_is_fresh(&stale, now));
+    }
     #[test]
     fn package_update_defaults_to_package_manager_and_requires_explicit_force() {
         assert_eq!(
@@ -1058,7 +1165,7 @@ mod tests {
             parse_package_update_choice("force"),
             PackageUpdateChoice::Force
         );
-        assert_eq!(parse_package_update_choice("n"), PackageUpdateChoice::Defer);
+        assert!(parse_package_update_choice("n") == PackageUpdateChoice::Defer);
     }
 
     #[test]

@@ -342,6 +342,27 @@ pub fn run_with_result_force(seal_id: String, preview: bool, force: bool) -> boo
         }
     }
 
+    let backup_paths: Vec<PathBuf> = seal
+        .files
+        .iter()
+        .zip(&prepared)
+        .filter(|(entry, prepared_entry)| !entry.is_dir && prepared_entry.target.exists())
+        .map(|(entry, _)| PathBuf::from(&entry.path))
+        .collect();
+    match crate::core::emergency_backup::create(
+        &format!("Before applying seal {seal_id}"),
+        &backup_paths,
+    ) {
+        Ok(Some(backup_id)) => println!(
+            "Emergency backup saved as {backup_id}. Recover with `dam recover {backup_id}`."
+        ),
+        Ok(None) => {}
+        Err(error) => {
+            println!("Error: Cannot safely overwrite workspace files: {error}");
+            return false;
+        }
+    }
+
     println!("Restoring workspace files to matches from {}...", seal_id);
 
     for (entry, prepared_entry) in seal.files.iter().zip(prepared) {

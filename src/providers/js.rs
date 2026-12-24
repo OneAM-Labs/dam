@@ -30,13 +30,26 @@ commands = [
 
 [profiles.full]
 description = "Full Admin Access"
-include = ["**/*"]
-exclude = [".git/**", "node_modules/**", ".dam/**"]
+include = [
+    "**/*",
+]
+exclude = [
+    ".git/",
+    "node_modules/",
+    ".dam/",
+]
 
 [profiles.contributor]
 description = "Contributor Access (No secrets)"
-include = ["**/*"]
-exclude = [".git/**", "node_modules/**", ".dam/**", "**/*.env"]
+include = [
+    "**/*",
+]
+exclude = [
+    ".git/",
+    "node_modules/",
+    ".dam/",
+    "**/*.env",
+]
 
 streams = ["main"]
 releases = []

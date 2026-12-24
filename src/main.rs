@@ -205,6 +205,44 @@ fn main() {
         return;
     }
 
+    if let Commands::SyncReservoirs {
+        all,
+        stream,
+        action,
+        platform,
+        force,
+        diff,
+        verbose,
+        stop_on_error,
+    } = cli.command
+    {
+        let succeeded = commands::sync_reservoirs::run(
+            &original_cwd,
+            all,
+            stream,
+            action,
+            platform,
+            force,
+            diff,
+            verbose,
+            stop_on_error,
+            cli.no_input,
+            cli.yes,
+            cli_server_mode,
+        );
+        if !succeeded {
+            std::process::exit(2);
+        }
+        return;
+    }
+
+    if matches!(cli.command, Commands::Reservoirs) {
+        if !commands::reservoirs::run(&original_cwd) {
+            std::process::exit(2);
+        }
+        return;
+    }
+
     // For all other commands, resolve the active reservoir root and change working directory.
     let root = resolve_and_cd_reservoir(&original_cwd);
 
@@ -231,13 +269,15 @@ fn main() {
     }
 
     // Trigger automatic background update check unless running manual update command.
-    if !matches!(cli.command, Commands::Update) {
+    if !matches!(cli.command, Commands::Update { .. }) {
         commands::update::auto_check();
     }
 
     match cli.command {
         Commands::Source { .. } => unreachable!(),
-        Commands::Inspect { rules, target } => commands::inspect::run(rules, target),
+        Commands::Inspect { rules, tracked, ignored, files, full, limit, target, archive } => {
+            commands::inspect::run(rules, tracked, ignored, files, full, limit, target, archive)
+        }
         Commands::Drain { target } => commands::drain::run(target),
         Commands::Destroy { archive } => commands::destroy::run(archive),
         Commands::Collect {
@@ -279,18 +319,26 @@ fn main() {
                 rule_priority,
             );
         }
-        Commands::Seal { message, list } => {
-            if let Some(n) = list {
+        Commands::Seal {
+            message,
+            list,
+            list_global,
+        } => {
+            if let Some(n) = list_global {
+                commands::seal::list_all_seals(n);
+            } else if let Some(n) = list {
                 commands::seal::list_seals(n);
             } else if let Some(msg) = message {
                 commands::seal::run(msg, Vec::new());
             } else {
                 println!(
-                    "Error: You must provide a message to create a seal, or use --list <N> to view history."
+                    "Error: You must provide a message to create a seal, or use --list <N> or --list-global to view history."
                 );
             }
         }
-        Commands::Timeline { graph } => commands::timeline::run(graph),
+        Commands::Timeline { graph, mode, limit, since, stream, all } => {
+            commands::timeline::run(graph, mode, limit, since, stream, all)
+        }
         Commands::Stream { command } => commands::stream::run(command),
         Commands::Flowinto { name } => commands::flowinto::run(name),
         Commands::Apply {
@@ -330,7 +378,12 @@ fn main() {
                 println!("Error: Choose a seal ID, --latest, --release, --latest-release, --stable, or --latest-stable.");
             }
         }
-        Commands::Merge { source, apply } => commands::merge::run(source, apply),
+        Commands::Merge { command } => match command {
+            cli::MergeCommands::Into { target, diff, policy } => {
+                commands::merge::run(Some(target), false, diff, policy)
+            }
+            cli::MergeCommands::Review => commands::merge::run(None, true, false, None),
+        }
         Commands::Export { target } => match target {
             cli::ExportTarget::Seal { seal_id, zip } => {
                 commands::export::run(seal_id, zip, false, None);
@@ -365,12 +418,16 @@ fn main() {
                 }
             }
         },
-        Commands::Update => {
-            commands::update::run();
+        Commands::SyncReservoirs { .. } | Commands::Reservoirs => unreachable!(),
+        Commands::Update { notes } => {
+            commands::update::run(notes);
         }
         Commands::Pr { command } => commands::pr::run(command),
         Commands::Releases { command } => commands::releases::run(command),
         Commands::Stable { command } => commands::stable::run(command),
+        Commands::Recover { backup_id, list, preview } => {
+            commands::recover::run(backup_id, list, preview)
+        }
     }
 }
 

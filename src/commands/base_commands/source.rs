@@ -160,6 +160,9 @@ pub fn run(name: Option<String>, upgrade: bool, profile: Option<String>) {
         if !config_content.contains("time_display") {
             config_content.push_str("time_display = \"local\"\n");
         }
+        if !config_content.contains("emergency_backup_limit") {
+            config_content.push_str("emergency_backup_limit = 10\n");
+        }
 
         // --- END MIGRATIONS ---
 
@@ -309,6 +312,7 @@ disable_overwrite_check = false
 server_mode = false
 time_display = "local"
 overwrite_check_exclude = []
+emergency_backup_limit = 10
 "#,
         CURRENT_VERSION, project_name, suppress_warning, p_override, i_override, enforce_pwd
     );

@@ -35,15 +35,29 @@ commands = [
 
 [profiles.full]
 description = "Full Admin Access"
-include = ["**/*"]
-exclude = [".git/**", "node_modules/**", ".firebase/**", ".dam/**"]
+include = [
+    "**/*",
+]
+exclude = [
+    ".git/",
+    "node_modules/",
+    ".firebase/",
+    ".dam/",
+]
 
 [profiles.contributor]
 description = "Contributor Access (No env files or service accounts)"
-include = ["**/*"]
+include = [
+    "**/*",
+]
 exclude = [
-    ".git/**", "node_modules/**", ".firebase/**", ".dam/**",
-    "**/.env", "**/serviceAccountKey.json", "firebase-debug.log"
+    ".git/",
+    "node_modules/",
+    ".firebase/",
+    ".dam/",
+    "**/.env",
+    "**/serviceAccountKey.json",
+    "firebase-debug.log",
 ]
 
 

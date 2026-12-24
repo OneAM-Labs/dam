@@ -34,3 +34,23 @@ pub fn allowed_commands_for(name: &str) -> Vec<String> {
         _ => vec![],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::get_provider;
+
+    #[test]
+    fn generated_provider_profiles_are_valid_multiline_toml() {
+        for name in ["custom", "firebase", "flutter", "js", "python", "rust"] {
+            let generated = get_provider(name).default_toml("template-test");
+            let parsed: toml::Value = toml::from_str(&generated)
+                .unwrap_or_else(|error| panic!("{name} template is invalid TOML: {error}"));
+            let profiles = parsed["profiles"].as_table().expect("profiles table");
+            assert!(!profiles.is_empty(), "{name} template should define profiles");
+            for (profile_name, profile) in profiles {
+                assert!(profile["include"].is_array(), "{name}/{profile_name} include list");
+                assert!(profile["exclude"].is_array(), "{name}/{profile_name} exclude list");
+            }
+        }
+    }
+}
