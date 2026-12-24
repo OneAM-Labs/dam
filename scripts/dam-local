@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LOCAL_HOME="${DAM_LOCAL_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/dam/local-release}"
+LOCAL_TARGET="$LOCAL_HOME/cargo-target"
+LOCAL_BIN_DIR="${DAM_LOCAL_BIN_DIR:-$HOME/.local/bin}"
+LOCAL_BIN_NAME="${DAM_LOCAL_BIN_NAME:-dam-local}"
+LOCAL_BIN="$LOCAL_BIN_DIR/$LOCAL_BIN_NAME"
+
+mkdir -p "$LOCAL_BIN_DIR" "$LOCAL_HOME"
+printf 'Building isolated DAM release binary...\n'
+CARGO_TARGET_DIR="$LOCAL_TARGET" cargo build --release --locked --manifest-path "$REPO_ROOT/Cargo.toml" --bin dam
+
+BUILT_BIN="$LOCAL_TARGET/release/dam"
+if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* || "$(uname -s)" == CYGWIN* ]]; then
+    BUILT_BIN+=".exe"
+    LOCAL_BIN+=".exe"
+fi
+
+TEMP_BIN="$(mktemp "$LOCAL_BIN_DIR/.${LOCAL_BIN_NAME}.XXXXXX")"
+trap 'rm -f "$TEMP_BIN"' EXIT
+install -m 0755 "$BUILT_BIN" "$TEMP_BIN"
+mv -f "$TEMP_BIN" "$LOCAL_BIN"
+trap - EXIT
+printf 'Installed isolated release binary: %s\n' "$LOCAL_BIN"
+printf 'Build artifacts: %s\n' "$LOCAL_TARGET"
+printf 'The regular dam executable and repository target directory were not modified.\n'
+
+if [[ ":${PATH:-}:" != *":$LOCAL_BIN_DIR:"* ]]; then
+    printf 'Add this directory to PATH to run %s from anywhere: %s\n' "$LOCAL_BIN_NAME" "$LOCAL_BIN_DIR"
+fi
+
+if (( $# > 0 )); then
+    "$LOCAL_BIN" "$@"
+fi

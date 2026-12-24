@@ -6,4 +6,9 @@ LICENSE
 CONTRIBUTING.md
 README.md
 SECURITY.md
+CHANGELOG.md
+COMMANDS.md
+AGENTS.md
 .purities
+tests/
+scripts/

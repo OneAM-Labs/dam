@@ -1,6 +1,6 @@
 [package]
 name = "dam"
-version = "0.6.3"
+version = "0.7.0"
 edition = "2024"
 
 [dependencies]
@@ -12,6 +12,8 @@ toml = "0.8"
 walkdir = "2"
 chrono = "0.4"
 glob = "0.3"
+ignore = "0.4"
+zstd = "0.13"
 sha2 = "0.10"
 flate2 = "1.0"
 tar = "0.4"
@@ -22,10 +24,8 @@ rand = "0.8"
 rpassword = "7.2"
 base64 = "0.21"
 keyring = "2.3.2"
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Console"] }
 
-[target.x86_64-pc-windows-gnu]
-linker = "x86_64-w64-mingw32-gcc"
-ar = "x86_64-w64-mingw32-ar"

@@ -1,6 +1,7 @@
 use std::fs::{self, File};
-use std::io::{self, Write};
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::collections::HashSet;
 use std::collections::HashMap;
 use std::time::UNIX_EPOCH;
 use serde_json;
@@ -11,6 +12,11 @@ use crate::commands::base_commands::settings::get_toml_val;
 use chrono::{DateTime, FixedOffset};
 use flate2::read::ZlibDecoder;
 use sha2::{Digest, Sha256};
+
+struct PreparedEntry {
+    target: PathBuf,
+    contents: Option<Vec<u8>>,
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct HashCacheEntry {
@@ -45,12 +51,6 @@ fn hash_file_with_cache(path: &Path, cache: &mut HashMap<String, HashCacheEntry>
     let size = meta.len();
     let key = path.to_string_lossy().to_string();
 
-    if let Some(entry) = cache.get(&key) {
-        if entry.mtime == mtime && entry.size == size {
-            return Some(entry.hash.clone());
-        }
-    }
-
     let mut file = File::open(path).ok()?;
     let mut hasher = Sha256::new();
     io::copy(&mut file, &mut hasher).ok()?;
@@ -58,6 +58,84 @@ fn hash_file_with_cache(path: &Path, cache: &mut HashMap<String, HashCacheEntry>
 
     cache.insert(key, HashCacheEntry { hash: computed.clone(), mtime, size });
     Some(computed)
+}
+
+fn prepare_seal_entries(seal: &seal::Seal) -> Result<Vec<PreparedEntry>, String> {
+    let root = std::env::current_dir().map_err(|error| error.to_string())?;
+    let canonical_root = fs::canonicalize(&root).map_err(|error| error.to_string())?;
+    let mut seen = HashSet::new();
+    let mut prepared = Vec::with_capacity(seal.files.len());
+
+    for entry in &seal.files {
+        let relative = Path::new(&entry.path);
+        if relative.as_os_str().is_empty()
+            || relative.is_absolute()
+            || relative.components().any(|component| {
+                matches!(component, Component::ParentDir | Component::RootDir | Component::Prefix(_))
+            })
+        {
+            return Err(format!("unsafe path '{}' is not a relative workspace path", entry.path));
+        }
+        if relative
+            .components()
+            .next()
+            .is_some_and(|component| component.as_os_str() == ".dam")
+        {
+            return Err(format!("refusing to overwrite DAM metadata at '{}'", entry.path));
+        }
+        if !seen.insert(relative.to_path_buf()) {
+            return Err(format!("duplicate workspace path '{}'", entry.path));
+        }
+
+        let target = root.join(relative);
+        let mut existing = target.as_path();
+        let canonical_existing = loop {
+            if fs::symlink_metadata(existing).is_ok() {
+                break fs::canonicalize(existing)
+                    .map_err(|_| format!("cannot safely resolve '{}'", entry.path))?;
+            }
+            existing = existing
+                .parent()
+                .ok_or_else(|| format!("cannot resolve parent for '{}'", entry.path))?;
+        };
+        if !canonical_existing.starts_with(&canonical_root) {
+            return Err(format!("path '{}' resolves outside the workspace", entry.path));
+        }
+        if fs::symlink_metadata(&target).is_ok() {
+            let resolved_metadata = fs::metadata(&target)
+                .map_err(|_| format!("cannot safely inspect '{}'", entry.path))?;
+            if entry.is_dir && !resolved_metadata.is_dir() {
+                return Err(format!("directory entry '{}' conflicts with a non-directory", entry.path));
+            }
+            if !entry.is_dir && !resolved_metadata.is_file() {
+                return Err(format!("file entry '{}' targets a non-regular file", entry.path));
+            }
+        }
+
+        let contents = if entry.is_dir {
+            None
+        } else {
+            if entry.hash.len() != 64 || !entry.hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(format!("invalid object hash for '{}'", entry.path));
+            }
+            let object_path = Path::new(".dam/objects").join(&entry.hash);
+            let object_file = File::open(&object_path)
+                .map_err(|_| format!("missing object '{}' for '{}'", entry.hash, entry.path))?;
+            let mut decoder = ZlibDecoder::new(object_file);
+            let mut data = Vec::new();
+            decoder
+                .read_to_end(&mut data)
+                .map_err(|_| format!("corrupt compressed object '{}'", entry.hash))?;
+            let actual_hash = format!("{:x}", Sha256::digest(&data));
+            if actual_hash != entry.hash {
+                return Err(format!("object hash verification failed for '{}'", entry.path));
+            }
+            Some(data)
+        };
+
+        prepared.push(PreparedEntry { target, contents });
+    }
+    Ok(prepared)
 }
 
 fn find_latest_global_seal() -> Option<String> {
@@ -109,15 +187,68 @@ pub fn run_latest_global(preview: bool) {
     }
 }
 
+pub fn run_release(name: Option<String>, latest: bool, preview: bool) {
+    match crate::commands::releases::resolve_release_seal(name.as_deref(), latest) {
+        Ok(seal_id) => {
+            println!("Applying release snapshot from seal '{}'...", seal_id);
+            run(seal_id, preview);
+        }
+        Err(error) => println!("Error: {}", error),
+    }
+}
+
+pub fn run_stable(version: Option<String>, latest: bool, stream: Option<String>, preview: bool) {
+    match crate::commands::stable::resolve_stable_seal(
+        version.as_deref(),
+        latest,
+        stream.as_deref(),
+    ) {
+        Ok(seal_id) => {
+            println!("Applying stable snapshot from seal '{}'...", seal_id);
+            run(seal_id, preview);
+        }
+        Err(error) => println!("Error: {}", error),
+    }
+}
+
 pub fn run(seal_id: String, preview: bool) {
+    let _ = run_with_result(seal_id, preview);
+}
+
+/// Applies a seal and returns whether the operation completed.
+/// This lets callers such as `flowinto` avoid changing streams after an aborted restore.
+pub fn run_with_result(seal_id: String, preview: bool) -> bool {
+    run_with_result_force(seal_id, preview, false)
+}
+
+pub fn run_with_result_force(seal_id: String, preview: bool, force: bool) -> bool {
     let seal_meta_path = format!(".dam/seals/{}.json", seal_id);
     if !Path::new(&seal_meta_path).exists() {
         println!("Error: Seal '{}' not found.", seal_id);
-        return;
+        return false;
     }
 
-    let meta_content = fs::read_to_string(&seal_meta_path).unwrap();
-    let seal: seal::Seal = serde_json::from_str(&meta_content).unwrap();
+    let meta_content = match fs::read_to_string(&seal_meta_path) {
+        Ok(content) => content,
+        Err(error) => {
+            println!("Error: Could not read seal metadata: {}", error);
+            return false;
+        }
+    };
+    let seal: seal::Seal = match serde_json::from_str(&meta_content) {
+        Ok(seal) => seal,
+        Err(error) => {
+            println!("Error: Seal '{}' has invalid metadata: {}", seal_id, error);
+            return false;
+        }
+    };
+    let prepared = match prepare_seal_entries(&seal) {
+        Ok(entries) => entries,
+        Err(error) => {
+            println!("Error: Cannot apply seal '{}': {}", seal_id, error);
+            return false;
+        }
+    };
 
     if preview {
         println!("\n--- Preview of Restoration [{}] ---", seal_id);
@@ -125,33 +256,36 @@ pub fn run(seal_id: String, preview: bool) {
         for file in &seal.files {
             println!("  →  {}", file.path);
         }
-        return;
+        return true;
     }
 
     // Safety Intercept: Verify if workspace tracking has items collected
     let staging_content = fs::read_to_string(".dam/staging.json").unwrap_or_else(|_| "[]".to_string());
     let staged_files: Vec<String> = serde_json::from_str(&staging_content).unwrap_or_default();
 
-    if !staged_files.is_empty() {
+    if !staged_files.is_empty() && !force {
         println!("\nWARNING: Unsaved changes detected in your staging area.");
         println!("Restoring may permanently overwrite adjustments made to those files.");
-        print!("Would you like to auto-seal your current work before restoring? (Y/n): ");
-        io::stdout().flush().unwrap();
-
-        let mut input = String::new();
-        io::stdin().read_line(&mut input).unwrap();
-        let input = input.trim().to_lowercase();
-
-        if input == "y" || input.is_empty() {
+        if crate::prompts::confirm(
+            "Would you like to auto-seal your current work before restoring? (y/N): ",
+            false,
+            true,
+        ) {
             print!("Enter safety seal message: ");
-            io::stdout().flush().unwrap();
+            let _ = io::stdout().flush();
             let mut msg = String::new();
-            io::stdin().read_line(&mut msg).unwrap();
+            let _ = crate::prompts::read_line(&mut msg);
             let msg = msg.trim();
             let fallback_msg = format!("Pre-apply snapshot for {}", seal_id);
             
             let final_msg = if msg.is_empty() { &fallback_msg } else { msg };
-            seal::run(final_msg.to_string(),Vec::new());
+            if seal::run(final_msg.to_string(), Vec::new()).is_empty() {
+                println!("Aborted. Could not create a safety seal; workspace was not changed.");
+                return false;
+            }
+        } else {
+            println!("Aborted. Seal staged work or clear staging before applying.");
+            return false;
         }
     }
 
@@ -171,13 +305,13 @@ pub fn run(seal_id: String, preview: bool) {
     // Load hash cache to speed up repeated hash computations on large repos
     let mut hash_cache = load_hash_cache();
 
-    if !overwrite_check_disabled {
+    if !overwrite_check_disabled && !force {
         let mut changed_locally = Vec::new();
-        for entry in &seal.files {
+        for (entry, prepared_entry) in seal.files.iter().zip(&prepared) {
             if entry.is_dir || overwrite_check_exclude.contains(&entry.path) {
                 continue;
             }
-            let workspace_target = Path::new(&entry.path);
+            let workspace_target = &prepared_entry.target;
             if workspace_target.exists() {
                 if let Some(current_hash) = hash_file_with_cache(workspace_target, &mut hash_cache) {
                     if current_hash != entry.hash {
@@ -195,47 +329,73 @@ pub fn run(seal_id: String, preview: bool) {
             for path in &changed_locally {
                 println!("  - {}", path);
             }
-            print!("Overwrite these files anyway? (y/N): ");
-            io::stdout().flush().unwrap();
-
-            let mut input = String::new();
-            io::stdin().read_line(&mut input).unwrap();
-            if !input.trim().eq_ignore_ascii_case("y") {
+            if !crate::prompts::confirm(
+                "Overwrite these files anyway? (y/N): ",
+                false,
+                false,
+            ) {
                 println!("Aborted. No files were changed.");
                 // Save partial cache updates so subsequent runs benefit
                 save_hash_cache(&hash_cache);
-                return;
+                return false;
             }
+        }
+    }
+
+    let backup_paths: Vec<PathBuf> = seal
+        .files
+        .iter()
+        .zip(&prepared)
+        .filter(|(entry, prepared_entry)| !entry.is_dir && prepared_entry.target.exists())
+        .map(|(entry, _)| PathBuf::from(&entry.path))
+        .collect();
+    match crate::core::emergency_backup::create(
+        &format!("Before applying seal {seal_id}"),
+        &backup_paths,
+    ) {
+        Ok(Some(backup_id)) => println!(
+            "Emergency backup saved as {backup_id}. Recover with `dam recover {backup_id}`."
+        ),
+        Ok(None) => {}
+        Err(error) => {
+            println!("Error: Cannot safely overwrite workspace files: {error}");
+            return false;
         }
     }
 
     println!("Restoring workspace files to matches from {}...", seal_id);
 
-    for entry in &seal.files {
-        let workspace_target = Path::new(&entry.path);
+    for (entry, prepared_entry) in seal.files.iter().zip(prepared) {
+        let workspace_target = prepared_entry.target;
 
         if entry.is_dir {
-            fs::create_dir_all(workspace_target).unwrap();
+            if let Err(error) = fs::create_dir_all(&workspace_target) {
+                println!("Error creating directory '{}': {}", workspace_target.display(), error);
+                return false;
+            }
             println!("  ✓ Applied Directory: {}", entry.path);
         } else {
             if let Some(parent) = workspace_target.parent() {
-                fs::create_dir_all(parent).unwrap();
+                if let Err(error) = fs::create_dir_all(parent) {
+                    println!("Error creating parent directory '{}': {}", parent.display(), error);
+                    return false;
+                }
             }
-            
-            let obj_path = Path::new(".dam/objects").join(&entry.hash);
-            if obj_path.exists() {
-                let compressed_file = File::open(obj_path).unwrap();
-                let mut decoder = ZlibDecoder::new(compressed_file);
-                let mut out_file = File::create(workspace_target).unwrap();
-                io::copy(&mut decoder, &mut out_file).unwrap();
-                println!("  ✓ Applied: {}", entry.path);
-            } else {
-                println!("  ! Warning: Object {} missing for file {}", entry.hash, entry.path);
+
+            let Some(contents) = prepared_entry.contents else {
+                println!("Error: No prepared contents for '{}'.", entry.path);
+                return false;
+            };
+            if let Err(error) = fs::write(&workspace_target, contents) {
+                println!("Error writing '{}': {}", entry.path, error);
+                return false;
             }
+            println!("  ✓ Applied: {}", entry.path);
         }
     }
     // Save updated hash cache for future runs
     save_hash_cache(&hash_cache);
 
     println!("\nStream successfully brought back to state: {}", seal_id);
+    true
 }

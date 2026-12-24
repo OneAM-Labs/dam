@@ -178,7 +178,41 @@ fn default_whats_new() -> String {
 // --- CACHE MANAGEMENT --- //
 
 fn get_cache_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local_app_data).join("DAM").join("update_cache.json");
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+            let cache_root = env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(home).join(".cache"));
+            return cache_root.join("dam").join("update_cache.json");
+        }
+    }
+
+    // Last-resort fallback for environments with no writable user-home variables.
     env::temp_dir().join("dam_cli_update_cache.json")
+}
+
+fn cache_is_fresh(cache: &UpdateCache, now: u64) -> bool {
+    now.saturating_sub(cache.last_checked) < 86400
+}
+
+fn refresh_cache_after_update(manifest: &UpdateManifest) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    save_cache(&UpdateCache {
+        last_checked: now,
+        last_notified: now,
+        manifest: Some(manifest.clone()),
+    });
 }
 
 fn load_cache() -> UpdateCache {
@@ -190,7 +224,18 @@ fn load_cache() -> UpdateCache {
 
 fn save_cache(cache: &UpdateCache) {
     if let Ok(json) = serde_json::to_string(cache) {
-        let _ = fs::write(get_cache_path(), json);
+        let path = get_cache_path();
+        if let Some(parent) = path.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _ = fs::write(path, json);
     }
 }
 
@@ -209,7 +254,7 @@ pub fn auto_check() {
         .unwrap_or_default()
         .as_secs();
 
-    if now.saturating_sub(cache.last_checked) >= 86400 {
+    if !cache_is_fresh(&cache, now) {
         if let Some(manifest) = fetch_manifest(Duration::from_secs(5)) {
             cache.last_checked = now;
             cache.manifest = Some(manifest);
@@ -238,25 +283,14 @@ pub fn auto_check() {
 
             let c = Colors::detect();
             println!("\n🔔 {}Auto-Update Alert{}", c.yellow, c.reset);
-            print_update_prompt(manifest);
-
-            print!("\nWould you like to install the update now? (y/N): ");
-            io::stdout().flush().unwrap();
-            let mut input = String::new();
-
-            if io::stdin().read_line(&mut input).is_ok() && input.trim().eq_ignore_ascii_case("y") {
-                if !execute_update(manifest) {
-                    package_manager_update();
-                }
+            if offer_update(manifest) {
                 std::process::exit(0);
-            } else {
-                println!("Update deferred. Continuing execution...\n");
             }
         }
     }
 }
 
-pub fn run() {
+pub fn run(notes_only: bool) {
     cleanup_old_exe();
     println!("🔄 Checking for updates...");
 
@@ -279,29 +313,233 @@ pub fn run() {
     cache.manifest = Some(manifest.clone());
     save_cache(&cache);
 
+    if notes_only {
+        print_release_notes(&manifest);
+        println!("No update was installed. Run `dam update` when you are ready to choose an update method.");
+        return;
+    }
+
     if !is_newer_version(CURRENT_VERSION, &manifest.version) {
         println!("✅ DAM is up to date (v{}).", CURRENT_VERSION);
         return;
     }
 
-    print_update_prompt(&manifest);
+    let _ = offer_update(&manifest);
+    // Whether the user declined, used the package manager, or forced a direct update,
+    // avoid immediately asking again if the installed version has not changed yet.
+    cache.last_notified = now;
+    save_cache(&cache);
+}
 
-    print!("\nWould you like to install the update now? (y/N): ");
-    io::stdout().flush().unwrap();
+fn print_release_notes(manifest: &UpdateManifest) {
+    let package_manager = detect_package_manager_install();
+    println!("{}", render_release_notes(manifest, package_manager));
+}
+
+fn render_release_notes(manifest: &UpdateManifest, package_manager: Option<PackageManager>) -> String {
+    let mut output = format!(
+        "\nDAM update information\n  Installed version : v{CURRENT_VERSION}\n  Available version : v{}\n  Priority          : {:?}\n\nWhat this update includes:\n{}\n\nFull release notes: {}\n\nWhat happens if you run `dam update`:\n",
+        manifest.version, manifest.urgency, manifest.description, manifest.whats_new_url
+    );
+    if let Some(pm) = package_manager {
+        output.push_str(&format!(
+            "  DAM will recommend the {} command: {}\n  No package-manager command runs without your confirmation.\n  Direct binary replacement is a separate explicit choice.\n",
+            pm.name(),
+            pm.display_command()
+        ));
+    } else {
+        output.push_str(
+            "  DAM will download the selected platform build, verify its SHA-256 checksum,\n  stage the executable, then request your approval before replacing the installed binary.\n",
+        );
+    }
+    output
+}
+
+/// Presents the appropriate update choice and runs the selected update method.
+/// Package-managed installs default to the system package manager; direct replacement
+/// is available only after the user explicitly chooses to force it.
+fn offer_update(manifest: &UpdateManifest) -> bool {
+    print_update_prompt(manifest);
+
+    if let Some(pm) = detect_package_manager_install() {
+        println!("⚠️  This appears to be a package-managed installation ({}).", pm.name());
+        println!("   Recommended: {}", pm.display_command());
+        println!("DAM will not replace a package-managed executable unless you explicitly choose force.");
+        if !crate::prompts::can_prompt() {
+            println!("Non-interactive mode: DAM did not run a privileged package-manager command.");
+            println!("To update DAM, run: {}", pm.display_command());
+            return false;
+        }
+        print!("\nRun package manager now? [Y/n] (or [f]orce direct update): ");
+        io::stdout().flush().unwrap();
+
+        let mut input = String::new();
+        match crate::prompts::read_line(&mut input) {
+            Ok(0) | Err(_) => {
+            println!("Update deferred. To update DAM, run: {}\n", pm.display_command());
+            return false;
+            }
+            Ok(_) => {}
+        }
+
+        match parse_package_update_choice(&input) {
+            PackageUpdateChoice::PackageManager => {
+                if run_package_manager_update(pm) {
+                    refresh_cache_after_update(manifest);
+                    true
+                } else {
+                    offer_standalone_fallback(pm, manifest)
+                }
+            }
+            PackageUpdateChoice::Force => {
+                println!("⚠️  Forcing a direct replacement of the package-managed executable.");
+                if execute_update(manifest) {
+                    true
+                } else {
+                    println!("Direct update failed. You can update with: {}", pm.display_command());
+                    false
+                }
+            }
+            PackageUpdateChoice::Defer => {
+                println!("Update deferred. To update DAM, run: {}\n", pm.display_command());
+                false
+            }
+        }
+    } else {
+        print!("\nWould you like to install the update now? (y/N): ");
+        io::stdout().flush().unwrap();
+        let mut input = String::new();
+        if crate::prompts::read_line(&mut input).is_ok()
+            && input.trim().eq_ignore_ascii_case("y")
+        {
+            execute_update(manifest)
+        } else {
+            println!("Update deferred. Continuing execution...\n");
+            false
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PackageUpdateChoice {
+    PackageManager,
+    Force,
+    Defer,
+}
+
+fn parse_package_update_choice(input: &str) -> PackageUpdateChoice {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "" | "y" | "yes" | "p" | "package" => PackageUpdateChoice::PackageManager,
+        "f" | "force" => PackageUpdateChoice::Force,
+        _ => PackageUpdateChoice::Defer,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StandaloneFallbackChoice {
+    UninstallAndInstall,
+    Defer,
+}
+
+fn parse_standalone_fallback_choice(input: &str) -> StandaloneFallbackChoice {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "u" | "uninstall" | "standalone" => StandaloneFallbackChoice::UninstallAndInstall,
+        _ => StandaloneFallbackChoice::Defer,
+    }
+}
+
+fn offer_standalone_fallback(pm: PackageManager, manifest: &UpdateManifest) -> bool {
+    println!("\nThe package-manager update failed; DAM is still installed and unchanged.");
+    println!("You can remove the package-managed copy and install the verified standalone binary in your user bin directory.");
+    if !crate::prompts::can_prompt() {
+        println!("Non-interactive mode will not uninstall packages. Fix the package-manager error or rerun interactively to choose this alternative.");
+        return false;
+    }
+    print!("Uninstall {} and install standalone DAM? Type 'u' to confirm [u/N]: ", pm.name());
+    let _ = io::stdout().flush();
     let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
+    if !matches!(crate::prompts::read_line(&mut input), Ok(n) if n > 0)
+        || parse_standalone_fallback_choice(&input) != StandaloneFallbackChoice::UninstallAndInstall
+    {
+        println!("No changes made. The package-managed installation remains in place.");
+        return false;
+    }
+    uninstall_and_install_standalone(pm, manifest)
+}
 
-    if !input.trim().eq_ignore_ascii_case("y") {
-        println!("Update skipped.");
-        // Ensure auto-check respects this decision by updating the notification cooldown
-        cache.last_notified = now;
-        save_cache(&cache);
-        return;
+fn standalone_install_path() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/dam"))
+    }
+    #[cfg(windows)]
+    {
+        env::var_os("LOCALAPPDATA")
+            .map(|home| PathBuf::from(home).join("Programs/DAM/dam.exe"))
+    }
+}
+
+fn uninstall_and_install_standalone(pm: PackageManager, manifest: &UpdateManifest) -> bool {
+    let Some(target) = standalone_install_path() else {
+        println!("❌ Could not determine your user-local binary directory; package was not removed.");
+        return false;
+    };
+    if target.exists() {
+        println!("❌ Standalone target already exists: {}", target.display());
+        println!("   Move or remove it first; package was not removed.");
+        return false;
+    }
+    let Some(parent) = target.parent() else {
+        println!("❌ Invalid standalone install path; package was not removed.");
+        return false;
+    };
+    if let Err(error) = fs::create_dir_all(parent) {
+        println!("❌ Cannot prepare {}: {}. Package was not removed.", parent.display(), error);
+        return false;
     }
 
-    if !execute_update(&manifest) {
-        package_manager_update();
+    let Some((archive, extract_dir, new_bin)) = download_update_binary(manifest) else {
+        println!("❌ Could not download and verify the standalone update. Package was not removed.");
+        return false;
+    };
+
+    let staged = parent.join(format!(".dam-new-{}", std::process::id()));
+    if let Err(error) = fs::copy(&new_bin, &staged) {
+        println!("❌ Could not stage standalone executable: {}. Package was not removed.", error);
+        cleanup_update_payload(&archive, &extract_dir);
+        return false;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)) {
+            println!("❌ Could not set executable permissions: {}. Package was not removed.", error);
+            let _ = fs::remove_file(&staged);
+            cleanup_update_payload(&archive, &extract_dir);
+            return false;
+        }
+    }
+
+    println!("Removing the package-managed DAM installation with {}...", pm.name());
+    if !run_package_manager_uninstall(pm) {
+        let _ = fs::remove_file(&staged);
+        cleanup_update_payload(&archive, &extract_dir);
+        println!("Package removal failed; the staged standalone binary was discarded.");
+        return false;
+    }
+
+    if let Err(error) = fs::rename(&staged, &target) {
+        println!("❌ Package was removed, but standalone installation could not be finalized: {}", error);
+        println!("   Verified binary is staged at: {}", staged.display());
+        println!("   Move it to {} and ensure it is executable.", target.display());
+        cleanup_update_payload(&archive, &extract_dir);
+        return false;
+    }
+    cleanup_update_payload(&archive, &extract_dir);
+    println!("✅ Installed DAM v{} at {}", manifest.version, target.display());
+    println!("   Ensure {} is in your PATH.", parent.display());
+    refresh_cache_after_update(manifest);
+    true
 }
 
 // --- CORE UPDATE LOGIC --- //
@@ -324,96 +562,97 @@ fn has_write_permission() -> bool {
     false
 }
 
+fn report_permission_denied() {
+    println!("❌ DAM cannot replace the installed executable because its directory is not writable.");
+    if let Some(pm) = detect_package_manager_install() {
+        println!("   This executable is owned by {} and should be updated through that package manager.", pm.name());
+        println!("   Recommended command: {}", pm.display_command());
+        println!("   Do not run 'sudo dam update'; use the package manager command above instead.");
+    } else {
+        println!("   Reinstall DAM to a user-writable location, or update it with the package manager that installed it.");
+        println!("   Running 'sudo dam update' is not recommended because it can replace the wrong executable or leave ownership inconsistent.");
+    }
+}
+
 fn execute_update(manifest: &UpdateManifest) -> bool {
     // 1. Check for elevated permissions before downloading anything
     if !has_write_permission() {
-        println!("❌ Permission Denied! The CLI is installed in a system or protected directory.");
-        #[cfg(unix)]
-        println!("   Try running the update command with sudo: 'sudo dam update'");
-        #[cfg(windows)]
-        println!("   Try running your terminal as Administrator.");
+        report_permission_denied();
         return false;
     }
 
+    let Some((archive, extract_dir, new_bin)) = download_update_binary(manifest) else {
+        return false;
+    };
+    if apply_update(&new_bin) {
+        println!("\n✨ Successfully updated to v{}! ✨", manifest.version);
+        refresh_cache_after_update(manifest);
+        cleanup_update_payload(&archive, &extract_dir);
+        if let Some(pm) = detect_package_manager_install() {
+            refresh_package_manager_hashes(pm);
+        }
+        return true;
+    }
+    cleanup_update_payload(&archive, &extract_dir);
+    false
+}
+
+fn download_update_binary(manifest: &UpdateManifest) -> Option<(PathBuf, PathBuf, PathBuf)> {
     let target_os = env::consts::OS;
     let payload = match target_os {
         "windows" => manifest.downloads.windows.as_ref(),
         "linux" => manifest.downloads.linux.as_ref(),
         _ => None,
     };
-
-    if let Some(download_info) = payload {
-        println!("📥 Downloading update payload...");
-        let temp_dir = env::temp_dir();
-        
-        // Retain the exact file name and extension from the URL (e.g. dam-windows.zip)
-        let file_name = download_info.url.split('/').last().unwrap_or("dam_update_payload.archive");
-        let archive_path = temp_dir.join(file_name);
-
-        if !download_file(&download_info.url, &archive_path) {
-            return false;
-        }
-
-        println!("🔒 Verifying secure checksum...");
-        if !verify_checksum(&archive_path, &download_info.checksum) {
-            println!(
-                "❌ SECURITY ALERT: Checksum mismatch! The download may be corrupted or compromised."
-            );
-            let _ = fs::remove_file(&archive_path);
-            return false;
-        }
-        println!("✅ Checksum verified successfully.");
-
-        println!("📦 Extracting update...");
-        let extract_dir = temp_dir.join("dam_extract");
-
-        let _ = fs::remove_dir_all(&extract_dir);
-        let _ = fs::create_dir_all(&extract_dir);
-        let bin_name = if target_os == "windows" {
-            "dam.exe"
-        } else {
-            "dam"
-        };
-
-        if extract_payload(&archive_path, &extract_dir, bin_name) {
-            // Because extract_payload succeeded, we are guaranteed to find the valid binary here
-            if let Some(new_bin_path) = find_executable(&extract_dir, bin_name) {
-                if apply_update(&new_bin_path) {
-                    println!("\n✨ Successfully updated to v{}! ✨", manifest.version);
-                    let _ = fs::remove_file(get_cache_path()); // Wipe cache to give the fresh binary a clean slate
-                    let _ = fs::remove_file(&archive_path);
-                    let _ = fs::remove_dir_all(&extract_dir);
-                    if let Some(pm) = detect_package_manager_install() {
-                        refresh_package_manager_hashes(pm);
-                    }
-                    return true;
-                }
-            }
-
-            let _ = fs::remove_file(&archive_path);
-            let _ = fs::remove_dir_all(&extract_dir);
-        } else {
-            println!(
-                "❌ Could not find a valid '{}' executable inside the payload format.",
-                bin_name
-            );
-            println!(
-                "💡 Debug Info: The downloaded payload and extracted files were left for inspection:"
-            );
-            println!("   Payload:   {}", archive_path.display());
-            println!("   Extracted: {}", extract_dir.display());
-            println!(
-                "   Check if the executable is inside this folder or if the archive got corrupted."
-            );
-        }
-    } else {
-        println!(
-            "⚠️  Auto-update is currently not supported for {}.",
-            target_os
-        );
+    let Some(download_info) = payload else {
+        println!("⚠️  Auto-update is currently not supported for {}.", target_os);
         println!("Please download the latest version manually from: https://dam-pcp.web.app");
+        return None;
+    };
+
+    println!("📥 Downloading update payload...");
+    let temp_dir = env::temp_dir();
+    let suffix = std::process::id();
+    let file_name = download_info.url.rsplit('/').next().unwrap_or("dam_update_payload.archive");
+    let archive_path = temp_dir.join(format!("dam-update-{suffix}-{file_name}"));
+    if !download_file(&download_info.url, &archive_path) {
+        println!("❌ Failed to download update payload from the configured URL.");
+        return None;
     }
-    false
+
+    println!("🔒 Verifying secure checksum...");
+    if !verify_checksum(&archive_path, &download_info.checksum) {
+        println!("❌ SECURITY ALERT: Checksum mismatch! The downloaded update was rejected.");
+        let _ = fs::remove_file(&archive_path);
+        return None;
+    }
+    println!("✅ Checksum verified successfully.");
+
+    println!("📦 Extracting update...");
+    let extract_dir = temp_dir.join(format!("dam-extract-{suffix}"));
+    let _ = fs::remove_dir_all(&extract_dir);
+    if fs::create_dir_all(&extract_dir).is_err() {
+        let _ = fs::remove_file(&archive_path);
+        println!("❌ Could not create temporary extraction directory.");
+        return None;
+    }
+    let binary_name = if target_os == "windows" { "dam.exe" } else { "dam" };
+    if !extract_payload(&archive_path, &extract_dir, binary_name) {
+        println!("❌ The verified payload did not contain a valid '{}' executable.", binary_name);
+        println!("   Payload: {}", archive_path.display());
+        println!("   Extracted files: {}", extract_dir.display());
+        return None;
+    }
+    let Some(binary) = find_executable(&extract_dir, binary_name) else {
+        println!("❌ Could not locate the extracted executable.");
+        return None;
+    };
+    Some((archive_path, extract_dir, binary))
+}
+
+fn cleanup_update_payload(archive: &Path, extract_dir: &Path) {
+    let _ = fs::remove_file(archive);
+    let _ = fs::remove_dir_all(extract_dir);
 }
 
 fn apply_update(new_bin: &Path) -> bool {
@@ -429,14 +668,8 @@ fn apply_update(new_bin: &Path) -> bool {
 
     if let Err(e) = fs::rename(&current_exe, &old_exe) {
         if e.kind() == io::ErrorKind::PermissionDenied {
-            println!(
-                "❌ Permission Denied! The CLI is installed in a system folder ({}).",
-                current_exe.display()
-            );
-            #[cfg(unix)]
-            println!("   Try running the update command with sudo: 'sudo dam update'");
-            #[cfg(windows)]
-            println!("   Try running your terminal as Administrator.");
+            println!("❌ Permission denied while replacing {}.", current_exe.display());
+            report_permission_denied();
         } else {
             println!("❌ Failed to prepare executable for update: {}", e);
         }
@@ -480,6 +713,16 @@ enum PackageManager {
 }
 
 impl PackageManager {
+    fn name(&self) -> &'static str {
+        match self {
+            PackageManager::Pacman => "pacman",
+            PackageManager::Apt => "apt",
+            PackageManager::AptGet => "apt-get",
+            PackageManager::Dnf => "dnf",
+            PackageManager::Yum => "yum",
+        }
+    }
+
     fn commands(&self) -> Vec<Vec<&'static str>> {
         match self {
             PackageManager::Pacman => vec![vec!["sudo", "pacman", "-Syu", "dam"]],
@@ -503,6 +746,26 @@ impl PackageManager {
             PackageManager::AptGet => vec![vec!["sudo", "apt-get", "update"]],
             PackageManager::Dnf => vec![vec!["sudo", "dnf", "makecache"]],
             PackageManager::Yum => vec![vec!["sudo", "yum", "makecache"]],
+        }
+    }
+
+    fn uninstall_commands(&self) -> Vec<Vec<&'static str>> {
+        match self {
+            PackageManager::Pacman => vec![vec!["sudo", "pacman", "-R", "dam"]],
+            PackageManager::Apt => vec![vec!["sudo", "apt", "remove", "dam"]],
+            PackageManager::AptGet => vec![vec!["sudo", "apt-get", "remove", "dam"]],
+            PackageManager::Dnf => vec![vec!["sudo", "dnf", "remove", "dam"]],
+            PackageManager::Yum => vec![vec!["sudo", "yum", "remove", "dam"]],
+        }
+    }
+
+    fn display_uninstall_command(&self) -> &'static str {
+        match self {
+            PackageManager::Pacman => "sudo pacman -R dam",
+            PackageManager::Apt => "sudo apt remove dam",
+            PackageManager::AptGet => "sudo apt-get remove dam",
+            PackageManager::Dnf => "sudo dnf remove dam",
+            PackageManager::Yum => "sudo yum remove dam",
         }
     }
 
@@ -539,79 +802,93 @@ fn find_program(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn is_system_install(exe: &Path) -> bool {
-    if let Ok(canon) = fs::canonicalize(exe) {
-        let system_dirs = ["/usr/bin", "/usr/local/bin", "/bin", "/usr/sbin", "/sbin"];
-        return system_dirs.iter().any(|d| canon.starts_with(d));
-    }
-    false
-}
-
 fn detect_package_manager_install() -> Option<PackageManager> {
-    let current_exe = env::current_exe().ok()?;
-    if !is_system_install(&current_exe) {
-        return None;
-    }
+    let exe = env::current_exe().ok().and_then(|path| {
+        fs::canonicalize(&path).ok().or(Some(path))
+    })?;
 
-    if find_program("pacman").is_some() {
+    // Check package ownership instead of assuming every executable under /usr/bin
+    // belongs to whichever package manager happens to be installed on the machine.
+    if find_program("pacman").is_some()
+        && package_manager_owns_executable("pacman", &["-Qo"], &exe)
+    {
         return Some(PackageManager::Pacman);
     }
-    if find_program("apt").is_some() {
-        return Some(PackageManager::Apt);
+
+    if package_manager_owns_executable("dpkg-query", &["-S"], &exe) {
+        if find_program("apt").is_some() {
+            return Some(PackageManager::Apt);
+        }
+        if find_program("apt-get").is_some() {
+            return Some(PackageManager::AptGet);
+        }
     }
-    if find_program("apt-get").is_some() {
-        return Some(PackageManager::AptGet);
+
+    if package_manager_owns_executable("rpm", &["-qf"], &exe) {
+        if find_program("dnf").is_some() {
+            return Some(PackageManager::Dnf);
+        }
+        if find_program("yum").is_some() {
+            return Some(PackageManager::Yum);
+        }
     }
-    if find_program("dnf").is_some() {
-        return Some(PackageManager::Dnf);
-    }
-    if find_program("yum").is_some() {
-        return Some(PackageManager::Yum);
-    }
+
     None
 }
 
-fn package_manager_update() -> bool {
-    if let Some(pm) = detect_package_manager_install() {
-        println!("⚠️  Detected package-managed installation via {}.", match pm {
-            PackageManager::Pacman => "pacman",
-            PackageManager::Apt => "apt",
-            PackageManager::AptGet => "apt-get",
-            PackageManager::Dnf => "dnf",
-            PackageManager::Yum => "yum",
-        });
-        println!("   Direct self-update was not possible, so this is the fallback path.");
-        println!("   Recommended command: {}\n", pm.display_command());
-        print!("Run the package manager update now? (y/N): ");
-        io::stdout().flush().unwrap();
+fn package_manager_owns_executable(manager: &str, args: &[&str], executable: &Path) -> bool {
+    Command::new(manager)
+        .args(args)
+        .arg(executable)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
 
-        let mut input = String::new();
-        if io::stdin().read_line(&mut input).ok().map_or(false, |_| input.trim().eq_ignore_ascii_case("y")) {
-            for cmd in pm.commands() {
-                let mut program = Command::new(cmd[0]);
-                for arg in &cmd[1..] {
-                    program.arg(arg);
-                }
-                match program.status() {
-                    Ok(status) if status.success() => continue,
-                    Ok(status) => {
-                        println!("❌ Package manager command exited with status {}.", status);
-                        return false;
-                    }
-                    Err(e) => {
-                        println!("❌ Failed to execute package manager command: {}", e);
-                        return false;
-                    }
-                }
-            }
-            println!("✅ Package manager update finished successfully.");
-            return true;
-        } else {
-            println!("Update skipped. Use the recommended package manager command or run 'dam update' again later.");
+fn run_package_manager_update(pm: PackageManager) -> bool {
+    for cmd in pm.commands() {
+        let mut program = Command::new(cmd[0]);
+        for arg in &cmd[1..] {
+            program.arg(arg);
         }
-        return false;
+        match program.status() {
+            Ok(status) if status.success() => continue,
+            Ok(status) => {
+                println!("❌ Package manager command exited with status {}.", status);
+                println!("   Retry manually with: {}", pm.display_command());
+                return false;
+            }
+            Err(e) => {
+                println!("❌ Failed to execute package manager command: {}", e);
+                println!("   Run manually with: {}", pm.display_command());
+                return false;
+            }
+        }
     }
-    false
+    println!("✅ Package manager update finished successfully.");
+    true
+}
+
+fn run_package_manager_uninstall(pm: PackageManager) -> bool {
+    for cmd in pm.uninstall_commands() {
+        let mut program = Command::new(cmd[0]);
+        for arg in &cmd[1..] {
+            program.arg(arg);
+        }
+        match program.status() {
+            Ok(status) if status.success() => continue,
+            Ok(status) => {
+                println!("❌ Package removal exited with status {}.", status);
+                println!("   If needed, retry manually with: {}", pm.display_uninstall_command());
+                return false;
+            }
+            Err(error) => {
+                println!("❌ Could not run package removal: {}", error);
+                println!("   If needed, run manually: {}", pm.display_uninstall_command());
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn refresh_package_manager_hashes(pm: PackageManager) {
@@ -823,4 +1100,98 @@ fn find_executable(dir: &Path, target_name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        cache_is_fresh, UpdateCache,
+        render_release_notes, Downloads, PackageManager, PackageUpdateChoice, StandaloneFallbackChoice,
+        UpdateManifest, Urgency,
+        parse_package_update_choice, parse_standalone_fallback_choice,
+    };
+
+    #[test]
+    fn release_notes_explain_changes_and_update_behavior_without_installing() {
+        let manifest = UpdateManifest {
+            version: "0.7.0".into(),
+            urgency: Urgency::Medium,
+            description: "Review-first merges and safer workspace cleanup.".into(),
+            whats_new_url: "https://example.test/notes".into(),
+            downloads: Downloads { windows: None, linux: None },
+        };
+        let notes = render_release_notes(&manifest, None);
+        assert!(notes.contains("What this update includes"));
+        assert!(notes.contains("Review-first merges"));
+        assert!(notes.contains("SHA-256 checksum"));
+        assert!(notes.contains("https://example.test/notes"));
+        assert!(notes.contains("approval"));
+        let managed = render_release_notes(&manifest, Some(PackageManager::Apt));
+        assert!(managed.contains("sudo apt update && sudo apt install --only-upgrade dam"));
+        assert!(managed.contains("without your confirmation"));
+    }
+
+    #[test]
+    fn update_cache_expired_after_24_hours() {
+        let now = 200_000;
+        let fresh = UpdateCache { last_checked: now - 86_399, ..Default::default() };
+        let stale = UpdateCache { last_checked: now - 86_400, ..Default::default() };
+        assert!(cache_is_fresh(&fresh, now));
+        assert!(!cache_is_fresh(&stale, now));
+    }
+    #[test]
+    fn package_update_defaults_to_package_manager_and_requires_explicit_force() {
+        assert_eq!(
+            parse_package_update_choice("y"),
+            PackageUpdateChoice::PackageManager
+        );
+        assert_eq!(
+            parse_package_update_choice(""),
+            PackageUpdateChoice::PackageManager
+        );
+        assert_eq!(
+            parse_package_update_choice("p\n"),
+            PackageUpdateChoice::PackageManager
+        );
+        assert_eq!(
+            parse_package_update_choice("PACKAGE"),
+            PackageUpdateChoice::PackageManager
+        );
+        assert_eq!(
+            parse_package_update_choice("f"),
+            PackageUpdateChoice::Force
+        );
+        assert_eq!(
+            parse_package_update_choice("force"),
+            PackageUpdateChoice::Force
+        );
+        assert!(parse_package_update_choice("n") == PackageUpdateChoice::Defer);
+    }
+
+    #[test]
+    fn uninstall_fallback_requires_explicit_confirmation() {
+        assert_eq!(
+            parse_standalone_fallback_choice("y"),
+            StandaloneFallbackChoice::Defer
+        );
+        assert_eq!(
+            parse_standalone_fallback_choice("u"),
+            StandaloneFallbackChoice::UninstallAndInstall
+        );
+        assert_eq!(
+            parse_standalone_fallback_choice("UNINSTALL"),
+            StandaloneFallbackChoice::UninstallAndInstall
+        );
+        assert_eq!(
+            parse_standalone_fallback_choice(""),
+            StandaloneFallbackChoice::Defer
+        );
+    }
+
+    #[test]
+    fn package_managers_have_explicit_uninstall_commands() {
+        assert_eq!(PackageManager::Pacman.display_uninstall_command(), "sudo pacman -R dam");
+        assert_eq!(PackageManager::Apt.display_uninstall_command(), "sudo apt remove dam");
+        assert_eq!(PackageManager::Dnf.display_uninstall_command(), "sudo dnf remove dam");
+    }
 }

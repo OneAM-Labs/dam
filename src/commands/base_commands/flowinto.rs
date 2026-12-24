@@ -1,5 +1,4 @@
 use std::fs;
-use std::io::{self, Write};
 use std::path::Path;
 use crate::commands::apply;
 use crate::commands::seal;
@@ -18,25 +17,33 @@ pub fn run(name: String) {
 
     if !staged_paths.is_empty() {
         println!("\n⚠️  Unsaved continuity detected in your active workspace.");
-        print!("Create temporary Continuity Snapshot (Seal) before flowing? (Y/n): ");
-        io::stdout().flush().unwrap();
-
-        let mut input = String::new();
-        io::stdin().read_line(&mut input).unwrap();
-        if input.trim().to_lowercase() != "n" {
+        if crate::prompts::confirm(
+            "Create temporary Continuity Snapshot (Seal) before flowing? (y/N): ",
+            false,
+            true,
+        ) {
             let active = fs::read_to_string(".dam/CURRENT").unwrap_or_else(|_| "unknown".to_string());
             let snapshot_msg = format!("Continuity auto-snapshot before flowing from {} to {}", active.trim(), name);
-            seal::run(snapshot_msg,Vec::new());
+            if seal::run(snapshot_msg, Vec::new()).is_empty() {
+                println!("Flow cancelled. Could not seal staged work.");
+                return;
+            }
         } else {
-            println!("Leaving files unsealed. Flowing into stream...");
+            println!("Flow cancelled. Seal staged work or clear staging before switching streams.");
+            return;
         }
     }
 
-    fs::write(".dam/CURRENT", &name).unwrap();
-    println!("🌊 Flow successfully moved to workspace: {}", name);
-
     let meta = stream::get_or_create_meta(&name);
     if let Some(seal_id) = meta.latest_seal {
-        apply::run(seal_id, false);
+        if !apply::run_with_result(seal_id, false) {
+            println!("Flow cancelled. You are still on the current stream.");
+            return;
+        }
+        fs::write(".dam/CURRENT", &name).unwrap();
+        println!("🌊 Flow successfully moved to stream: {}", name);
+    } else {
+        fs::write(".dam/CURRENT", &name).unwrap();
+        println!("🌊 Flow moved to stream: {} (no snapshot to restore; workspace unchanged)", name);
     }
 }

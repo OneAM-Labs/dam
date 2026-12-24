@@ -86,23 +86,50 @@ As the project grows, test coverage will evolve. Always ensure that all existing
 cargo test
 ```
 
-### 5. Run Local CI Checks
+### 5. Run the Local CI Pipeline
 
-While the exact GitHub Actions CI workflows may evolve, contributors should run standard Rust formatting and linting checks locally before committing.
-
-#### Check formatting
+Run the same required test and documentation checks used by GitHub Actions:
 
 ```bash
-cargo fmt --all -- --check
+bash scripts/ci.sh
 ```
 
-#### Run the linter
+The pipeline runs locked, all-target Cargo tests (including CLI workflow tests), builds the
+documentation, and reports formatting and Clippy checks. Formatting and Clippy are currently
+advisory because the existing codebase has outstanding baseline violations; to make those checks
+fail the pipeline while working on cleanup, run:
 
 ```bash
-cargo clippy -- -D warnings
+DAM_STRICT_QUALITY=1 bash scripts/ci.sh
 ```
 
-> **Note:** If the project requires custom test harnesses or shell scripts in the future, they will be documented here. For now, rely on standard Cargo commands.
+You can also run the required test stage by itself on any supported CI operating system:
+
+```bash
+cargo test --locked --all-targets
+```
+
+To build and install a separate release-profile binary without replacing the system `dam` command,
+run the local installer:
+
+```bash
+bash scripts/dam-local
+```
+
+The optimized binary is installed as `~/.local/bin/dam-local`; build artifacts live separately under
+`$XDG_DATA_HOME/dam/local-release` (or `~/.local/share/dam/local-release`). The regular `dam`
+executable and repository `target` directory are not modified. Add `~/.local/bin` to `PATH` to run
+`dam-local` from any directory. The script prints a reminder when that directory is not currently
+on `PATH`. Set `DAM_LOCAL_HOME`, `DAM_LOCAL_BIN_DIR`, or `DAM_LOCAL_BIN_NAME` to customize the
+isolated build data location, install directory, or command name.
+
+Run the installed command directly, or provide arguments to the installer to build/install and
+then immediately invoke that binary from the current working directory:
+
+```bash
+dam-local inspect
+bash /path/to/dam/scripts/dam-local --version
+```
 
 ### 6. Submit a Pull Request
 

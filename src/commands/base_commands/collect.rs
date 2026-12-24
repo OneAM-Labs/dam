@@ -1,35 +1,28 @@
-use glob::Pattern;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::Match;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 struct Rule {
-    pattern: String,
-    base_dir: String,
+    matcher: Gitignore,
+    base_dir: PathBuf,
 }
 
 impl Rule {
-    fn matches(&self, path: &str) -> bool {
-        if !self.base_dir.is_empty() && !path.starts_with(&self.base_dir) {
-            return false;
-        }
-
-        let relative_path = if self.base_dir.is_empty() {
-            path
+    fn matched(&self, path: &str, is_dir: bool) -> Match<&ignore::gitignore::Glob> {
+        let candidate = Path::new(path);
+        let relative_path = if self.base_dir.as_os_str().is_empty() {
+            candidate
         } else {
-            &path[self.base_dir.len()..]
+            match candidate.strip_prefix(&self.base_dir) {
+                Ok(path) => path,
+                Err(_) => return Match::None,
+            }
         };
-
-        let pattern = if self.pattern.ends_with('/') {
-            format!("{}**", self.pattern)
-        } else {
-            self.pattern.clone()
-        };
-
-        Pattern::new(&pattern)
-            .map(|p| p.matches(relative_path))
-            .unwrap_or(false)
+        self.matcher
+            .matched_path_or_any_parents(relative_path, is_dir)
     }
 }
 
@@ -185,28 +178,21 @@ pub fn run(
                 println!("  - {}", c);
             }
 
-            print!(
-                "\nBy default, these files will be EXCLUDED. Do you want to explicitly INCLUDE them anyway? (y/N): "
-            );
-            io::stdout().flush().unwrap();
-
-            let mut input = String::new();
-            io::stdin().read_line(&mut input).unwrap();
-
-            if input.trim().eq_ignore_ascii_case("y") {
+            if crate::prompts::confirm(
+                "\nBy default, these files will be EXCLUDED. Do you want to explicitly INCLUDE them anyway? (y/N): ",
+                false,
+                false,
+            ) {
                 items_to_collect.extend(conflicts);
                 println!("Files explicitly included for this collection run.");
             } else {
                 println!("Files excluded (Impurities prevailed for this run).");
             }
 
-            print!(
-                "\nWould you like to save a default conflict resolution preference to avoid this warning in the future? \nType 'p' (Purities win), 'i' (Impurities win), or 'n' (Neither, keep warning me): "
-            );
-            io::stdout().flush().unwrap();
-
             let mut pref_input = String::new();
-            io::stdin().read_line(&mut pref_input).unwrap();
+            print!("\nWould you like to save a default conflict resolution preference? Type 'p', 'i', or 'n': ");
+            let _ = io::stdout().flush();
+            let _ = crate::prompts::read_line(&mut pref_input);
             let pref = pref_input.trim().to_lowercase();
 
             if pref == "p" {
@@ -318,16 +304,97 @@ fn resolve_config_priority(config_content: &str) -> (bool, bool, &'static str) {
 
 fn load_rules_from_file(path: &Path, base_dir: &str, target_vec: &mut Vec<Rule>) {
     if let Ok(content) = fs::read_to_string(path) {
-        for line in content.lines() {
+        let cwd = match std::env::current_dir() {
+            Ok(cwd) => cwd,
+            Err(error) => {
+                eprintln!("Warning: cannot resolve rule file base for '{}': {}", path.display(), error);
+                return;
+            }
+        };
+        let rule_base = if base_dir.is_empty() {
+            cwd
+        } else {
+            cwd.join(base_dir)
+        };
+        let mut builder = GitignoreBuilder::new(&rule_base);
+        let mut has_patterns = false;
+        for (line_number, line) in content.lines().enumerate() {
             let trimmed = line.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                target_vec.push(Rule {
-                    pattern: trimmed.replace('\\', "/"),
-                    base_dir: base_dir.to_string(),
-                });
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = anchor_rule_to_rule_file(trimmed);
+            match builder.add_line(None, &normalized) {
+                Ok(_) => has_patterns = true,
+                Err(error) => eprintln!(
+                    "Warning: ignoring invalid rule in '{}':{}: {}",
+                    path.display(),
+                    line_number + 1,
+                    error
+                ),
+            }
+        }
+        if has_patterns {
+            match builder.build() {
+                Ok(matcher) => target_vec.push(Rule {
+                    matcher,
+                    base_dir: PathBuf::from(base_dir),
+                }),
+                Err(error) => eprintln!("Warning: cannot build rule matcher for '{}': {}", path.display(), error),
             }
         }
     }
+}
+
+fn anchor_rule_to_rule_file(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return trimmed.to_string();
+    }
+
+    if let Some(negation) = trimmed.strip_prefix('!') {
+        if negation.starts_with('/') || negation.starts_with("**/") {
+            return trimmed.to_string();
+        }
+        // Plain wildcard names such as !*.secret remain Git-ignore-style basename matches.
+        // Literal slash-containing names and literals are anchored to this rule file.
+        if negation.contains('/') || literal_rule_name(negation) {
+            return format!("!/{negation}");
+        }
+        return trimmed.to_string();
+    }
+
+    if trimmed.starts_with('/') || trimmed.starts_with("**/") {
+        return trimmed.to_string();
+    }
+    if trimmed.contains('/') || literal_rule_name(trimmed) {
+        return format!("/{trimmed}");
+    }
+    trimmed.to_string()
+}
+
+fn literal_rule_name(pattern: &str) -> bool {
+    let pattern = pattern.trim_end_matches('/');
+    !pattern.is_empty()
+        && !pattern.contains('*')
+        && !pattern.contains('?')
+        && !pattern.contains('[')
+}
+
+fn rule_set_matches(rules: &[Rule], path: &str, is_dir: bool) -> bool {
+    let mut matched = false;
+    for rule in rules {
+        match rule.matched(path, is_dir) {
+            Match::Ignore(_) => matched = true,
+            Match::Whitelist(_) => matched = false,
+            Match::None => {}
+        }
+    }
+    matched
+}
+
+fn has_whitelist_rules(rules: &[Rule]) -> bool {
+    rules.iter().any(|rule| rule.matcher.num_whitelists() > 0)
 }
 
 fn collect_single_file(path: &Path, item_list: &mut Vec<String>, rules: &mut RuleSet) {
@@ -340,8 +407,8 @@ fn collect_single_file(path: &Path, item_list: &mut Vec<String>, rules: &mut Rul
     // so we no longer need to check parent directory contents here.
 
     let has_purities_rules = !rules.purities.is_empty();
-    let is_pure = rules.purities.iter().any(|r| r.matches(&clean_path));
-    let is_impure = rules.impurities.iter().any(|r| r.matches(&clean_path));
+    let is_pure = rule_set_matches(&rules.purities, &clean_path, false);
+    let is_impure = rule_set_matches(&rules.impurities, &clean_path, false);
 
     let passes = if has_purities_rules {
         is_pure && !is_impure
@@ -365,13 +432,7 @@ fn collect_single_file(path: &Path, item_list: &mut Vec<String>, rules: &mut Rul
         println!("'{}' matches an .impurities blocklist rule.", clean_path);
     }
 
-    print!("Do you want to explicitly include it anyway? (y/N): ");
-    io::stdout().flush().unwrap();
-
-    let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
-
-    if input.trim().eq_ignore_ascii_case("y") {
+    if crate::prompts::confirm("Do you want to explicitly include it anyway? (y/N): ", false, false) {
         item_list.push(clean_path);
         println!("File explicitly included for this collection run.");
     } else {
@@ -405,27 +466,18 @@ fn discover_items(
             format!("{}/", path_str)
         };
 
-        let is_dir_impure = current_rules
-            .impurities
-            .iter()
-            .any(|r| r.matches(&dir_prefix));
+        let is_dir_impure = rule_set_matches(&current_rules.impurities, &dir_prefix, true);
         let has_purities_rules = !current_rules.purities.is_empty();
 
         let mut should_block = false;
         let mut block_reason = "";
 
-        if is_dir_impure && !has_purities_rules {
+        if is_dir_impure
+            && !has_purities_rules
+            && !has_whitelist_rules(&current_rules.impurities)
+        {
             should_block = true;
             block_reason = "matches an .impurities blocklist rule";
-        } else if has_purities_rules {
-            let dir_allowed = current_rules
-                .purities
-                .iter()
-                .any(|r| r.matches(&dir_prefix) || r.pattern.starts_with(&dir_prefix));
-            if !dir_allowed {
-                should_block = true;
-                block_reason = "does not match any .purities allowlist rule";
-            }
         }
 
         let mut override_granted = false;
@@ -435,13 +487,11 @@ fn discover_items(
             if is_explicit_target && !path_str.is_empty() {
                 println!("\n[!] DIRECTORY RULE WARNING [!]");
                 println!("The targeted directory '{}' {}.", path_str, block_reason);
-                print!("Do you want to explicitly include it and scan its contents anyway? (y/N): ");
-                io::stdout().flush().unwrap();
-
-                let mut input = String::new();
-                io::stdin().read_line(&mut input).unwrap();
-
-                if !input.trim().eq_ignore_ascii_case("y") {
+                if !crate::prompts::confirm(
+                    "Do you want to explicitly include it and scan its contents anyway? (y/N): ",
+                    false,
+                    false,
+                ) {
                     println!("Directory excluded.");
                     return;
                 }
@@ -504,8 +554,8 @@ fn evaluate_and_push(
     rules: &RuleSet,
 ) {
     let has_purities_rules = !rules.purities.is_empty();
-    let is_pure = rules.purities.iter().any(|r| r.matches(clean_path));
-    let is_impure = rules.impurities.iter().any(|r| r.matches(clean_path));
+    let is_pure = rule_set_matches(&rules.purities, clean_path, false);
+    let is_impure = rule_set_matches(&rules.impurities, clean_path, false);
 
     if has_purities_rules {
         if is_pure {
@@ -519,5 +569,86 @@ fn evaluate_and_push(
         if !is_impure {
             item_list.push(clean_path.to_string());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GitignoreBuilder, Match, Rule, rule_set_matches};
+    use std::path::PathBuf;
+
+    fn rules(patterns: &[&str], base_dir: &str) -> Vec<Rule> {
+        let root = std::env::current_dir()
+            .expect("working directory should be available")
+            .join(base_dir);
+        let mut builder = GitignoreBuilder::new(root);
+        for pattern in patterns {
+            let normalized = super::anchor_rule_to_rule_file(pattern);
+            builder
+                .add_line(None, &normalized)
+                .expect("test rule should be valid");
+        }
+        vec![Rule {
+            matcher: builder.build().expect("test rules should build"),
+            base_dir: PathBuf::from(base_dir),
+        }]
+    }
+
+    #[test]
+    fn rule_files_support_comments_wildcards_directory_rules_and_negation() {
+        let impurities = rules(
+            &["# comment", "build/", "*.secret", "!build/keep.txt"],
+            "",
+        );
+
+        assert!(rule_set_matches(&impurities, "build/generated.js", false));
+        assert!(rule_set_matches(&impurities, "config/token.secret", false));
+        assert!(!rule_set_matches(&impurities, "build/keep.txt", false));
+        assert!(!rule_set_matches(&impurities, "src/main.rs", false));
+        assert!(matches!(impurities[0].matched("build", true), Match::Ignore(_)));
+    }
+
+    #[test]
+    fn nested_rules_are_scoped_to_their_directory_and_allow_gitignore_anchoring() {
+        let nested = rules(&["/only-here.txt", "docs/**/*.md"], "module");
+
+        assert!(rule_set_matches(&nested, "module/only-here.txt", false));
+        assert!(!rule_set_matches(&nested, "only-here.txt", false));
+        assert!(rule_set_matches(&nested, "module/docs/deep/guide.md", false));
+        assert!(!rule_set_matches(&nested, "module/docs/deep/guide.txt", false));
+    }
+
+    #[test]
+    fn impurity_negations_do_not_change_independent_purity_matches() {
+        let purities = rules(&["src/"], "");
+        let impurities = rules(&["src/", "!src/public.txt"], "");
+
+        assert!(rule_set_matches(&purities, "src/public.txt", false));
+        assert!(!rule_set_matches(&impurities, "src/public.txt", false));
+        assert!(rule_set_matches(&impurities, "src/private.txt", false));
+    }
+
+    #[test]
+    fn plain_directory_and_file_names_are_relative_to_the_rule_file() {
+        let purities = rules(&["src/", "README.md"], "");
+
+        assert!(rule_set_matches(&purities, "src/main.rs", false));
+        assert!(rule_set_matches(&purities, "README.md", false));
+        assert!(!rule_set_matches(&purities, "module/src/main.rs", false));
+        assert!(!rule_set_matches(&purities, "docs/README.md", false));
+
+        let nested = rules(&["src/"], "module");
+        assert!(rule_set_matches(&nested, "module/src/main.rs", false));
+        assert!(!rule_set_matches(&nested, "src/main.rs", false));
+        assert!(!rule_set_matches(&nested, "module/deeper/src/main.rs", false));
+    }
+
+    #[test]
+    fn explicit_recursive_directory_patterns_still_match_at_any_depth() {
+        let purities = rules(&["**/src/**"], "");
+
+        assert!(rule_set_matches(&purities, "src/main.rs", false));
+        assert!(rule_set_matches(&purities, "module/src/main.rs", false));
+        assert!(rule_set_matches(&purities, "module/deeper/src/lib.rs", false));
     }
 }

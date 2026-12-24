@@ -22,7 +22,7 @@ pub fn run(command: Option<PrCommands>) {
             io::stdout().flush().unwrap();
 
             let mut input = String::new();
-            io::stdin().read_line(&mut input).unwrap();
+            let _ = crate::prompts::read_line(&mut input);
             let trimmed = input.trim();
 
             if trimmed.is_empty() {
@@ -61,17 +61,19 @@ fn checkout_pr(provider: &dyn SyncProvider, number: u64) {
 
     if !staged_files.is_empty() {
         println!("\n⚠️  Unsaved changes detected in your active workspace.");
-        print!(
-            "Seal your current work before checking out PR #{}? (Y/n): ",
-            number
-        );
-        io::stdout().flush().unwrap();
-
-        let mut input = String::new();
-        io::stdin().read_line(&mut input).unwrap();
-        if input.trim().to_lowercase() != "n" {
+        if crate::prompts::confirm(
+            &format!("Seal your current work before checking out PR #{}? (y/N): ", number),
+            false,
+            true,
+        ) {
             let msg = format!("Safety seal before checking out PR #{}", number);
-            seal::run(msg, Vec::new());
+            if seal::run(msg, Vec::new()).is_empty() {
+                println!("PR checkout cancelled because staged work could not be sealed.");
+                return;
+            }
+        } else {
+            println!("PR checkout cancelled. Seal staged work or clear staging first.");
+            return;
         }
     }
 

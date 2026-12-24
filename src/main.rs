@@ -1,5 +1,6 @@
 mod cli;
 mod commands;
+mod prompts;
 pub mod core;
 pub mod providers;
 pub mod platforms;
@@ -168,11 +169,11 @@ fn check_and_warn_path() {
                 println!("  {}(Replace ~/.zshrc with ~/.bashrc if you use bash){}\n", c.dim, c.reset);
             }
             
-            print!("Would you like to permanently hide this warning? (y/N): ");
-            io::stdout().flush().unwrap();
-            
-            let mut input = String::new();
-            if io::stdin().read_line(&mut input).is_ok() && input.trim().eq_ignore_ascii_case("y") {
+            if crate::prompts::confirm(
+                "Would you like to permanently hide this warning? (y/N): ",
+                false,
+                false,
+            ) {
                 if let Some(marker) = get_global_marker_path() {
                     let _ = fs::write(marker, "1");
                     println!("{}✅ Warning permanently suppressed.{}\n", c.green, c.reset);
@@ -186,14 +187,59 @@ fn check_and_warn_path() {
 
 fn main() {
     let cli = Cli::parse();
-    
-    check_and_warn_path();
-
     let original_cwd = env::current_dir().unwrap();
+    let cli_server_mode = prompts::env_enabled("DAM_SERVER_MODE")
+        || original_cwd.ancestors().any(|directory| {
+            fs::read_to_string(directory.join(".dam/config.toml"))
+                .ok()
+                .and_then(|content| commands::settings::get_toml_val(&content, "server_mode"))
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        });
+    prompts::configure(cli.no_input || cli_server_mode, cli.yes);
+
+    check_and_warn_path();
 
     // The 'source' command handles its own initialization logic safely in the current dir.
     if let Commands::Source { name, upgrade, profile } = cli.command {
         commands::source::run(name, upgrade, profile);
+        return;
+    }
+
+    if let Commands::SyncReservoirs {
+        all,
+        stream,
+        action,
+        platform,
+        force,
+        diff,
+        verbose,
+        stop_on_error,
+    } = cli.command
+    {
+        let succeeded = commands::sync_reservoirs::run(
+            &original_cwd,
+            all,
+            stream,
+            action,
+            platform,
+            force,
+            diff,
+            verbose,
+            stop_on_error,
+            cli.no_input,
+            cli.yes,
+            cli_server_mode,
+        );
+        if !succeeded {
+            std::process::exit(2);
+        }
+        return;
+    }
+
+    if matches!(cli.command, Commands::Reservoirs) {
+        if !commands::reservoirs::run(&original_cwd) {
+            std::process::exit(2);
+        }
         return;
     }
 
@@ -223,13 +269,15 @@ fn main() {
     }
 
     // Trigger automatic background update check unless running manual update command.
-    if !matches!(cli.command, Commands::Update) {
+    if !matches!(cli.command, Commands::Update { .. }) {
         commands::update::auto_check();
     }
 
     match cli.command {
         Commands::Source { .. } => unreachable!(),
-        Commands::Inspect { rules, target } => commands::inspect::run(rules, target),
+        Commands::Inspect { rules, tracked, ignored, files, full, limit, target, archive } => {
+            commands::inspect::run(rules, tracked, ignored, files, full, limit, target, archive)
+        }
         Commands::Drain { target } => commands::drain::run(target),
         Commands::Destroy { archive } => commands::destroy::run(archive),
         Commands::Collect {
@@ -271,34 +319,71 @@ fn main() {
                 rule_priority,
             );
         }
-        Commands::Seal { message, list } => {
-            if let Some(n) = list {
+        Commands::Seal {
+            message,
+            list,
+            list_global,
+        } => {
+            if let Some(n) = list_global {
+                commands::seal::list_all_seals(n);
+            } else if let Some(n) = list {
                 commands::seal::list_seals(n);
             } else if let Some(msg) = message {
                 commands::seal::run(msg, Vec::new());
             } else {
                 println!(
-                    "Error: You must provide a message to create a seal, or use --list <N> to view history."
+                    "Error: You must provide a message to create a seal, or use --list <N> or --list-global to view history."
                 );
             }
         }
-        Commands::Timeline { graph } => commands::timeline::run(graph),
+        Commands::Timeline { graph, mode, limit, since, stream, all } => {
+            commands::timeline::run(graph, mode, limit, since, stream, all)
+        }
         Commands::Stream { command } => commands::stream::run(command),
         Commands::Flowinto { name } => commands::flowinto::run(name),
-        Commands::Apply { seal_id, preview, latest, latest_global } => {
-            if latest && latest_global {
-                println!("Error: --latest and --latest-global are mutually exclusive.");
+        Commands::Apply {
+            seal_id,
+            preview,
+            latest,
+            latest_global,
+            release,
+            latest_release,
+            stable,
+            latest_stable,
+            stream,
+        } => {
+            let selector_count = usize::from(seal_id.is_some())
+                + usize::from(latest)
+                + usize::from(latest_global)
+                + usize::from(release.is_some())
+                + usize::from(latest_release)
+                + usize::from(stable.is_some())
+                + usize::from(latest_stable);
+
+            if selector_count > 1 {
+                println!("Error: Choose exactly one seal, release, or stable version selector.");
+            } else if stream.is_some() && stable.is_none() && !latest_stable {
+                println!("Error: --stream can only be used with --stable or --latest-stable.");
             } else if latest_global {
                 commands::apply::run_latest_global(preview);
             } else if latest {
                 commands::apply::run_latest(preview);
+            } else if release.is_some() || latest_release {
+                commands::apply::run_release(release, latest_release, preview);
+            } else if stable.is_some() || latest_stable {
+                commands::apply::run_stable(stable, latest_stable, stream, preview);
             } else if let Some(id) = seal_id {
                 commands::apply::run(id, preview);
             } else {
-                println!("Error: You must provide a seal ID or use --latest / --latest-global.");
+                println!("Error: Choose a seal ID, --latest, --release, --latest-release, --stable, or --latest-stable.");
             }
         }
-        Commands::Merge { source, apply } => commands::merge::run(source, apply),
+        Commands::Merge { command } => match command {
+            cli::MergeCommands::Into { target, diff, policy } => {
+                commands::merge::run(Some(target), false, diff, policy)
+            }
+            cli::MergeCommands::Review => commands::merge::run(None, true, false, None),
+        }
         Commands::Export { target } => match target {
             cli::ExportTarget::Seal { seal_id, zip } => {
                 commands::export::run(seal_id, zip, false, None);
@@ -323,19 +408,26 @@ fn main() {
             commands::settings::run(key, value, interactive);
         },
         Commands::Creds { command } => commands::creds::run(command),
-        Commands::Sync { stream, action, platform, force, verbose, releases, clone } => {
+        Commands::Sync { stream, action, platform, force, diff, verbose, releases, clone } => {
             if releases {
                 commands::releases::sync_releases(stream, action, platform, force);
             } else {
-                commands::sync::run(stream, action, platform, force, verbose, clone);
+                let succeeded = commands::sync::run(stream, action, platform, force, diff, verbose, clone);
+                if cli_server_mode && !succeeded {
+                    std::process::exit(2);
+                }
             }
         },
-        Commands::Update => {
-            commands::update::run();
+        Commands::SyncReservoirs { .. } | Commands::Reservoirs => unreachable!(),
+        Commands::Update { notes } => {
+            commands::update::run(notes);
         }
         Commands::Pr { command } => commands::pr::run(command),
         Commands::Releases { command } => commands::releases::run(command),
         Commands::Stable { command } => commands::stable::run(command),
+        Commands::Recover { backup_id, list, preview } => {
+            commands::recover::run(backup_id, list, preview)
+        }
     }
 }
 
@@ -384,24 +476,19 @@ fn resolve_and_cd_reservoir(original_cwd: &Path) -> Option<PathBuf> {
                 "Warning: A parent reservoir exists at '{}'.",
                 parent.display()
             );
-            print!("Would you like to use the parent reservoir instead? (y/N): ");
-            io::stdout().flush().unwrap();
-
-            let mut input = String::new();
-            io::stdin().read_line(&mut input).unwrap();
-
-            if input.trim().eq_ignore_ascii_case("y") {
+            if crate::prompts::confirm(
+                "Would you like to use the parent reservoir instead? (y/N): ",
+                false,
+                true,
+            ) {
                 env::set_current_dir(&parent).unwrap();
                 return Some(parent);
             } else {
-                print!(
-                    "Would you like to permanently disable this warning for this child reservoir? (y/N): "
-                );
-                io::stdout().flush().unwrap();
-                let mut disable_input = String::new();
-                io::stdin().read_line(&mut disable_input).unwrap();
-
-                if disable_input.trim().eq_ignore_ascii_case("y") {
+                if crate::prompts::confirm(
+                    "Would you like to permanently disable this warning for this child reservoir? (y/N): ",
+                    false,
+                    true,
+                ) {
                     if let Ok(mut file) = fs::OpenOptions::new().append(true).open(&config_path) {
                         writeln!(file, "suppress_nested_warning = true").unwrap();
                         println!("Warning disabled and saved to config.");

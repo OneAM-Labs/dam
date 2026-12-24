@@ -4,38 +4,88 @@ use std::io::{self, Write};
 
 pub fn run(command: CredsCommands) {
     match command {
-        CredsCommands::Create { alias, vault } => {
+        CredsCommands::Create { alias, vault, cred_type, secret_file } => {
+            let interactive = crate::prompts::can_prompt();
+            let use_vault = vault || !interactive;
             let alias_name = if let Some(a) = alias {
                 a
+            } else if !interactive {
+                println!("❌ Non-interactive credential creation requires --alias.");
+                return;
             } else {
                 print!("Enter alias name (e.g., github_personal): ");
-                io::stdout().flush().unwrap();
+                let _ = io::stdout().flush();
                 let mut input = String::new();
-                io::stdin().read_line(&mut input).unwrap();
+                let _ = crate::prompts::read_line(&mut input);
                 input.trim().to_string()
             };
+            let alias_name = alias_name.trim().to_string();
+            if alias_name.is_empty() {
+                println!("❌ Credential alias cannot be empty.");
+                return;
+            }
 
-            println!("Select Credential Type:");
-            println!("  1. Fine-Grained Token (GitHub)");
-            println!("  2. Classic Token (GitHub)");
-            println!("  3. SSH Key");
-            println!("  4. Generic Secret");
-            print!("Choice [1-4]: ");
-            io::stdout().flush().unwrap();
-            let mut choice = String::new();
-            io::stdin().read_line(&mut choice).unwrap();
-
-            let (cred_type, secret) = match choice.trim() {
-                "1" => ("FineGrainedToken", rpassword::prompt_password("Enter Fine-Grained Token: ").unwrap()),
-                "2" => ("ClassicToken", rpassword::prompt_password("Enter Classic Token: ").unwrap()),
-                "3" => {
-                    print!("Enter path to private SSH key: ");
-                    io::stdout().flush().unwrap();
-                    let mut path = String::new();
-                    io::stdin().read_line(&mut path).unwrap();
-                    ("SshKey", path.trim().to_string())
+            let cred_type = if let Some(kind) = cred_type {
+                normalize_credential_type(&kind)
+            } else if interactive {
+                println!("Select Credential Type:");
+                println!("  1. Fine-Grained Token (GitHub)");
+                println!("  2. Classic Token (GitHub)");
+                println!("  3. SSH Key path");
+                println!("  4. Generic Secret");
+                print!("Choice [1-4]: ");
+                let _ = io::stdout().flush();
+                let mut choice = String::new();
+                let _ = crate::prompts::read_line(&mut choice);
+                match choice.trim() {
+                    "1" => Some("FineGrainedToken"),
+                    "2" => Some("ClassicToken"),
+                    "3" => Some("SshKey"),
+                    "4" => Some("Generic"),
+                    _ => None,
                 }
-                _ => ("Generic", rpassword::prompt_password("Enter Secret: ").unwrap()),
+            } else {
+                None
+            };
+
+            let Some(cred_type) = cred_type else {
+                println!("❌ Provide --type fine-grained|classic|ssh-key|generic (or choose 1-4 interactively).");
+                return;
+            };
+
+            let secret = if let Some(path) = secret_file {
+                if cred_type == "SshKey" {
+                    if let Err(error) = crate::prompts::validate_secret_file(std::path::Path::new(&path)) {
+                        println!("❌ {error}");
+                        return;
+                    }
+                    path
+                } else {
+                    match crate::prompts::read_secret_file(std::path::Path::new(&path)) {
+                        Ok(secret) => secret,
+                        Err(error) => {
+                            println!("❌ {error}");
+                            return;
+                        }
+                    }
+                }
+            } else if !interactive {
+                println!("❌ Non-interactive credential creation requires --secret-file.");
+                return;
+            } else if cred_type == "SshKey" {
+                print!("Enter path to private SSH key: ");
+                let _ = io::stdout().flush();
+                let mut path = String::new();
+                let _ = crate::prompts::read_line(&mut path);
+                path.trim().to_string()
+            } else {
+                match crate::prompts::read_secret(&format!("Enter {cred_type}: ")) {
+                    Ok(secret) => secret,
+                    Err(error) => {
+                        println!("❌ {error}");
+                        return;
+                    }
+                }
             };
 
             let cred = Credential {
@@ -45,9 +95,9 @@ pub fn run(command: CredsCommands) {
                 extra: None,
             };
 
-            match save_credential(cred, vault) {
+            match save_credential(cred, use_vault) {
                 Ok(_) => {
-                    if vault {
+                    if use_vault {
                         println!("✓ Credential '{}' saved securely in local Encrypted Vault.", alias_name);
                     } else {
                         println!("✓ Credential '{}' saved securely in OS Keychain.", alias_name);
@@ -73,5 +123,15 @@ pub fn run(command: CredsCommands) {
                 Err(e) => println!("❌ Failed to delete credential: {}", e),
             }
         }
+    }
+}
+
+fn normalize_credential_type(kind: &str) -> Option<&'static str> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "fine-grained" | "finegrainedtoken" | "fine-grained-token" => Some("FineGrainedToken"),
+        "classic" | "classictoken" | "classic-token" => Some("ClassicToken"),
+        "ssh-key" | "sshkey" => Some("SshKey"),
+        "generic" | "secret" => Some("Generic"),
+        _ => None,
     }
 }

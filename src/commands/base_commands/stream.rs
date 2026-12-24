@@ -22,6 +22,12 @@ pub struct StreamMeta {
     pub notes: Option<String>,
     #[serde(default)]
     pub latest_seal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_remote: Option<String>,
 }
 
 pub fn get_or_create_meta(name: &str) -> StreamMeta {
@@ -43,6 +49,9 @@ pub fn get_or_create_meta(name: &str) -> StreamMeta {
         goals: vec![],
         notes: None,
         latest_seal: None,
+        last_synced_at: None,
+        last_sync_action: None,
+        last_sync_remote: None,
     }
 }
 
@@ -62,13 +71,21 @@ fn prompt_user(prompt: &str, default: &str) -> String {
     print!("{} [{}]: ", prompt, default);
     io::stdout().flush().unwrap();
     let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
+    let _ = crate::prompts::read_line(&mut input);
     let trimmed = input.trim();
     if trimmed.is_empty() {
         default.to_string()
     } else {
         trimmed.to_string()
     }
+}
+
+pub fn mark_synced(name: &str, action: &str, remote: &str) {
+    let mut meta = get_or_create_meta(name);
+    meta.last_synced_at = Some(chrono::Utc::now().to_rfc3339());
+    meta.last_sync_action = Some(action.to_string());
+    meta.last_sync_remote = if remote.is_empty() { None } else { Some(remote.to_string()) };
+    save_meta(&meta);
 }
 
 pub fn run(command: Option<StreamCommands>) {
@@ -111,6 +128,9 @@ pub fn run(command: Option<StreamCommands>) {
                 notes: None,
                 // 🌟 Inherit the parent's seal! This connects the local history.
                 latest_seal: starting_seal, 
+                last_synced_at: None,
+                last_sync_action: None,
+                last_sync_remote: None,
             };
             
             save_meta(&meta);
@@ -250,12 +270,11 @@ pub fn run(command: Option<StreamCommands>) {
             }
             
             if !associated_seals.is_empty() {
-                print!("\n⚠️  Stream '{}' has {} associated seals.\nDeleting this stream will also permanently delete its history.\nAre you sure you want to proceed? (y/N): ", name, associated_seals.len());
-                io::stdout().flush().unwrap();
-                let mut input = String::new();
-                io::stdin().read_line(&mut input).unwrap();
-                
-                if input.trim().eq_ignore_ascii_case("y") {
+                if crate::prompts::confirm(
+                    &format!("\n⚠️  Stream '{}' has {} associated seals.\nDeleting this stream will also permanently delete its history.\nAre you sure you want to proceed? (y/N): ", name, associated_seals.len()),
+                    false,
+                    false,
+                ) {
                     let mut deleted_count = 0;
                     for seal_path in associated_seals {
                         if fs::remove_file(&seal_path).is_ok() {
@@ -268,11 +287,11 @@ pub fn run(command: Option<StreamCommands>) {
                     return;
                 }
             } else {
-                print!("Are you sure you want to delete stream '{}'? (y/N): ", name);
-                io::stdout().flush().unwrap();
-                let mut input = String::new();
-                io::stdin().read_line(&mut input).unwrap();
-                if !input.trim().eq_ignore_ascii_case("y") {
+                if !crate::prompts::confirm(
+                    &format!("Are you sure you want to delete stream '{}'? (y/N): ", name),
+                    false,
+                    false,
+                ) {
                     println!("Aborting.");
                     return;
                 }

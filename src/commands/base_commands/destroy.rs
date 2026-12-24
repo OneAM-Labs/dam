@@ -1,5 +1,4 @@
 use std::fs;
-use std::io::{self, Write};
 use std::path::Path;
 
 /// Reads the project name from config.toml, if set.
@@ -18,15 +17,6 @@ fn read_project_name() -> Option<String> {
         }
     }
     None
-}
-
-/// Prompts the user for a line of input, returning the trimmed string.
-fn prompt(msg: &str) -> String {
-    print!("{}", msg);
-    io::stdout().flush().unwrap();
-    let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
-    input.trim().to_string()
 }
 
 pub fn run(archive: bool) {
@@ -73,16 +63,17 @@ fn run_destroy(project_name: Option<String>) {
         }
     };
 
-    let input = prompt("> ");
-    if input != confirmation_word {
+    if !crate::prompts::confirm_exact("> ", &confirmation_word) {
         println!("Confirmation did not match. Destruction aborted.");
         return;
     }
 
     // Friction 3: final "are you sure"
     println!();
-    let yn = prompt("Are you absolutely sure? This is irreversible. (yes/N): ");
-    if yn.to_lowercase() != "yes" {
+    if !crate::prompts::confirm_exact(
+        "Are you absolutely sure? This is irreversible. Type 'yes': ",
+        "yes",
+    ) {
         println!("Destruction aborted.");
         return;
     }
@@ -118,8 +109,7 @@ fn run_archive(project_name: Option<String>) {
         }
     };
 
-    let input = prompt("> ");
-    if input != confirmation_word {
+    if !crate::prompts::confirm_exact("> ", &confirmation_word) {
         println!("Confirmation did not match. Archive aborted.");
         return;
     }
@@ -127,8 +117,7 @@ fn run_archive(project_name: Option<String>) {
     if Path::new(".dam_archive").exists() {
         println!();
         println!("Warning: .dam_archive already exists and will be overwritten.");
-        let yn = prompt("Continue? (yes/N): ");
-        if yn.to_lowercase() != "yes" {
+        if !crate::prompts::confirm_exact("Continue? Type 'yes': ", "yes") {
             println!("Archive aborted.");
             return;
         }
