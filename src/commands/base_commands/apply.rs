@@ -215,38 +215,56 @@ pub fn run(seal_id: String, preview: bool) {
     let _ = run_with_result(seal_id, preview);
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    Applied,
+    DeclinedOverwrite,
+    Failed,
+}
+
 /// Applies a seal and returns whether the operation completed.
 /// This lets callers such as `flowinto` avoid changing streams after an aborted restore.
 pub fn run_with_result(seal_id: String, preview: bool) -> bool {
-    run_with_result_force(seal_id, preview, false)
+    matches!(run_with_outcome(seal_id, preview), ApplyOutcome::Applied)
 }
 
 pub fn run_with_result_force(seal_id: String, preview: bool, force: bool) -> bool {
+    matches!(
+        run_with_force_outcome(seal_id, preview, force),
+        ApplyOutcome::Applied
+    )
+}
+
+pub fn run_with_outcome(seal_id: String, preview: bool) -> ApplyOutcome {
+    run_with_force_outcome(seal_id, preview, false)
+}
+
+pub fn run_with_force_outcome(seal_id: String, preview: bool, force: bool) -> ApplyOutcome {
     let seal_meta_path = format!(".dam/seals/{}.json", seal_id);
     if !Path::new(&seal_meta_path).exists() {
         println!("Error: Seal '{}' not found.", seal_id);
-        return false;
+        return ApplyOutcome::Failed;
     }
 
     let meta_content = match fs::read_to_string(&seal_meta_path) {
         Ok(content) => content,
         Err(error) => {
             println!("Error: Could not read seal metadata: {}", error);
-            return false;
+            return ApplyOutcome::Failed;
         }
     };
     let seal: seal::Seal = match serde_json::from_str(&meta_content) {
         Ok(seal) => seal,
         Err(error) => {
             println!("Error: Seal '{}' has invalid metadata: {}", seal_id, error);
-            return false;
+            return ApplyOutcome::Failed;
         }
     };
     let prepared = match prepare_seal_entries(&seal) {
         Ok(entries) => entries,
         Err(error) => {
             println!("Error: Cannot apply seal '{}': {}", seal_id, error);
-            return false;
+            return ApplyOutcome::Failed;
         }
     };
 
@@ -256,7 +274,7 @@ pub fn run_with_result_force(seal_id: String, preview: bool, force: bool) -> boo
         for file in &seal.files {
             println!("  →  {}", file.path);
         }
-        return true;
+        return ApplyOutcome::Applied;
     }
 
     // Safety Intercept: Verify if workspace tracking has items collected
@@ -281,11 +299,11 @@ pub fn run_with_result_force(seal_id: String, preview: bool, force: bool) -> boo
             let final_msg = if msg.is_empty() { &fallback_msg } else { msg };
             if seal::run(final_msg.to_string(), Vec::new()).is_empty() {
                 println!("Aborted. Could not create a safety seal; workspace was not changed.");
-                return false;
+                return ApplyOutcome::Failed;
             }
         } else {
             println!("Aborted. Seal staged work or clear staging before applying.");
-            return false;
+            return ApplyOutcome::Failed;
         }
     }
 
@@ -337,7 +355,7 @@ pub fn run_with_result_force(seal_id: String, preview: bool, force: bool) -> boo
                 println!("Aborted. No files were changed.");
                 // Save partial cache updates so subsequent runs benefit
                 save_hash_cache(&hash_cache);
-                return false;
+                return ApplyOutcome::DeclinedOverwrite;
             }
         }
     }
@@ -359,7 +377,7 @@ pub fn run_with_result_force(seal_id: String, preview: bool, force: bool) -> boo
         Ok(None) => {}
         Err(error) => {
             println!("Error: Cannot safely overwrite workspace files: {error}");
-            return false;
+            return ApplyOutcome::Failed;
         }
     }
 
@@ -371,24 +389,24 @@ pub fn run_with_result_force(seal_id: String, preview: bool, force: bool) -> boo
         if entry.is_dir {
             if let Err(error) = fs::create_dir_all(&workspace_target) {
                 println!("Error creating directory '{}': {}", workspace_target.display(), error);
-                return false;
+                return ApplyOutcome::Failed;
             }
             println!("  ✓ Applied Directory: {}", entry.path);
         } else {
             if let Some(parent) = workspace_target.parent() {
                 if let Err(error) = fs::create_dir_all(parent) {
                     println!("Error creating parent directory '{}': {}", parent.display(), error);
-                    return false;
+                    return ApplyOutcome::Failed;
                 }
             }
 
             let Some(contents) = prepared_entry.contents else {
                 println!("Error: No prepared contents for '{}'.", entry.path);
-                return false;
+                return ApplyOutcome::Failed;
             };
             if let Err(error) = fs::write(&workspace_target, contents) {
                 println!("Error writing '{}': {}", entry.path, error);
-                return false;
+                return ApplyOutcome::Failed;
             }
             println!("  ✓ Applied: {}", entry.path);
         }
@@ -397,5 +415,5 @@ pub fn run_with_result_force(seal_id: String, preview: bool, force: bool) -> boo
     save_hash_cache(&hash_cache);
 
     println!("\nStream successfully brought back to state: {}", seal_id);
-    true
+    ApplyOutcome::Applied
 }

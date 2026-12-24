@@ -2,7 +2,7 @@
 
 **DAM** is a modern developer platform and command-line tool for tracking, snapshotting, and restoring the state of your projects over time. Created by **oneam**, DAM is written primarily in Rust.
 
-> **Current release: DAM 0.7.0** — the project remains under active development.
+> **Current release: DAM 0.7.1** — the project remains under active development.
 >
 > DAM is currently in active development. The architecture, command-line interface, and internal APIs continue to evolve. v0.6.0 represents a major step forward with enhanced project sharing, release management, and Git interoperability.
 

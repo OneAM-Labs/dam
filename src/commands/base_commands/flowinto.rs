@@ -36,12 +36,20 @@ pub fn run(name: String) {
 
     let meta = stream::get_or_create_meta(&name);
     if let Some(seal_id) = meta.latest_seal {
-        if !apply::run_with_result(seal_id, false) {
+        let restore_outcome = apply::run_with_outcome(seal_id, false);
+        if restore_outcome == apply::ApplyOutcome::Failed {
             println!("Flow cancelled. You are still on the current stream.");
             return;
         }
         fs::write(".dam/CURRENT", &name).unwrap();
-        println!("🌊 Flow successfully moved to stream: {}", name);
+        if restore_outcome == apply::ApplyOutcome::DeclinedOverwrite {
+            println!(
+                "🌊 Flow moved to stream: {} (workspace unchanged; restore skipped)",
+                name
+            );
+        } else {
+            println!("🌊 Flow successfully moved to stream: {}", name);
+        }
     } else {
         fs::write(".dam/CURRENT", &name).unwrap();
         println!("🌊 Flow moved to stream: {} (no snapshot to restore; workspace unchanged)", name);

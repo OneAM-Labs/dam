@@ -518,12 +518,12 @@ fn local_reservoir_collect_seal_and_restore_workflow() {
         declined_output.contains("Aborted. No files were changed."),
         "unexpected flowinto output: {declined_output}"
     );
-    assert!(declined_output.contains("Flow cancelled."));
-    assert!(!declined_output.contains("Flow successfully moved to stream: alternate"));
+    assert!(declined_output.contains("Flow moved to stream: alternate"));
+    assert!(!declined_output.contains("Flow cancelled."));
     assert_eq!(
         fs::read_to_string(workspace.path.join(".dam/CURRENT")).unwrap(),
-        "main",
-        "declining the restore must keep the original stream active"
+        "alternate",
+        "declining the restore must still switch to the requested stream"
     );
     assert_eq!(
         fs::read_to_string(workspace.path.join("tracked.txt")).unwrap(),
