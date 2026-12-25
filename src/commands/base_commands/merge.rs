@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use serde::{Deserialize, Serialize};
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -54,14 +54,22 @@ struct MergeWorkspaceFile {
 
 fn default_merge_policy() -> String { "ask".to_string() }
 
-pub fn run(target: Option<String>, review_saved: bool, diff_only: bool, policy: Option<String>) {
+pub fn run(target: Option<String>, review_saved: bool, diff_only: bool, gui: bool, policy: Option<String>) {
     if !Path::new(".dam").exists() {
         println!("No reservoir found.");
         return;
     }
 
     if review_saved {
-        review_pending_merge();
+        review_pending_merge(gui);
+        return;
+    }
+
+    let pending_path = Path::new(".dam/pending_merge.json");
+    if pending_path.exists() {
+        println!("A merge proposal is already pending; refusing to replace it.");
+        println!("Review it with `dam merge review` (or `dam merge review --gui`) before starting another merge.");
+        println!("This also protects its shared review files from a new --diff run. To discard it, use `dam drain merge_workspace` and confirm the cleanup.");
         return;
     }
 
@@ -268,10 +276,10 @@ pub fn run(target: Option<String>, review_saved: bool, diff_only: bool, policy: 
         println!("Could not prepare merge review workspace: {error}");
         return;
     }
-    review_pending_merge();
+    review_pending_merge(gui);
 }
 
-fn review_pending_merge() {
+fn review_pending_merge(gui: bool) {
     let pending_path = Path::new(".dam/pending_merge.json");
     if !pending_path.exists() {
         println!("No pending merge found to review. Start one with `dam merge into <destination>`.");
@@ -291,6 +299,11 @@ fn review_pending_merge() {
         || fs::read_to_string(".dam/config.toml").ok()
             .and_then(|content| crate::commands::settings::get_toml_val(&content, "server_mode"))
             .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    if gui && server_mode {
+        println!("GUI merge review is unavailable in server mode; continuing with server-safe behavior.");
+    } else if gui && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        println!("GUI merge review requires a terminal user session; continuing without opening a folder.");
+    }
     if server_mode && (!pending.conflict_paths.is_empty() || !pending.conflicts.is_empty()) {
         println!("Merge stopped: {} conflict(s); server mode never merges conflicting changes.", pending.conflict_paths.len());
         return;
@@ -301,6 +314,9 @@ fn review_pending_merge() {
         return;
     }
     if !crate::prompts::can_prompt() {
+        if gui {
+            println!("GUI merge review requires an interactive user session; the proposal remains pending.");
+        }
         println!("Merge proposal saved but not approved. Run `dam merge review` in an interactive terminal to review it.");
         return;
     }
@@ -308,6 +324,11 @@ fn review_pending_merge() {
     if let Err(error) = write_review_workspace(&pending, false) {
         println!("Could not prepare merge review workspace: {error}");
         return;
+    }
+    if gui {
+        if let Err(error) = open_review_folder() {
+            println!("Could not open merge review folder: {error}");
+        }
     }
     let mut show_file_list = true;
     loop {
@@ -320,7 +341,7 @@ fn review_pending_merge() {
             print_changed_files(&pending);
             show_file_list = false;
         }
-        println!("Commands: <number> diff | list | e <number> edit | r <number> target|current | a approve | q quit");
+        println!("Commands: <number> diff | list | e <number> edit | r <number> target|current | g open folder | refresh | a approve | q quit");
         print!("merge-review> ");
         let _ = io::stdout().flush();
         let mut input = String::new();
@@ -334,7 +355,30 @@ fn review_pending_merge() {
             "list" | "l" => {
                 print_changed_files(&pending);
             }
+            "g" | "open" => {
+                match open_review_folder() {
+                    Ok(()) => println!("Opened .dam/merge_workspace/current in the default folder app."),
+                    Err(error) => println!("Could not open merge review folder: {error}"),
+                }
+            }
+            "refresh" => {
+                match import_reviewed_proposal_files(&mut pending) {
+                    Ok(()) => match persist_pending_merge(pending_path, &pending) {
+                        Ok(()) => println!("Imported edited proposal files and refreshed review diffs."),
+                        Err(error) => println!("Could not save refreshed proposal: {error}"),
+                    },
+                    Err(error) => println!("Could not refresh edited proposal files: {error}"),
+                }
+            }
             "a" | "approve" => {
+                if let Err(error) = import_reviewed_proposal_files(&mut pending) {
+                    println!("Could not finalize reviewed proposal: {error}");
+                    continue;
+                }
+                if let Err(error) = persist_pending_merge(pending_path, &pending) {
+                    println!("Could not persist finalized proposal: {error}");
+                    return;
+                }
                 if !pending.conflicts.is_empty() {
                     println!("Approval blocked: resolve every conflict first.");
                     continue;
@@ -345,14 +389,6 @@ fn review_pending_merge() {
                 }
                 if let Err(error) = persist_pending_merge(pending_path, &pending) {
                     println!("Could not persist reviewed proposal: {error}");
-                    return;
-                }
-                if let Err(error) = import_reviewed_proposal_files(&mut pending) {
-                    println!("Could not finalize reviewed proposal: {error}");
-                    continue;
-                }
-                if let Err(error) = persist_pending_merge(pending_path, &pending) {
-                    println!("Could not persist finalized proposal: {error}");
                     return;
                 }
                 apply_pending_merge(pending);
@@ -547,7 +583,10 @@ fn import_reviewed_proposal_files(pending: &mut PendingMerge) -> Result<(), Stri
             }
             Err(error) => return Err(error.to_string()),
         }
-        entry.hash = hash;
+        if hash != entry.hash {
+            entry.hash = hash;
+            pending.conflicts.retain(|conflict| conflict != &entry.path);
+        }
     }
     write_review_workspace(pending, false)
 }
@@ -855,6 +894,31 @@ fn print_changed_files(_pending: &PendingMerge) {
     match fs::read_to_string(".dam/merge_workspace/current/files.txt") {
         Ok(report) => print!("{report}"),
         Err(_) => println!("Changed-file list unavailable; inspect the saved merge proposal."),
+    }
+}
+
+fn open_review_folder() -> Result<(), String> {
+    if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        return Err("opening the review folder requires an interactive terminal".into());
+    }
+    let path = Path::new(".dam/merge_workspace/current");
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("explorer").arg(path).status();
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(path).status();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = std::process::Command::new("xdg-open").arg(path).status();
+    #[cfg(not(any(unix, target_os = "windows")))]
+    let status: Result<std::process::ExitStatus, io::Error> = Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "opening folders is not supported on this platform",
+    ));
+
+    let status = status.map_err(|error| format!("could not start the system folder opener: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("system folder opener exited with {status}"))
     }
 }
 

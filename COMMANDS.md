@@ -344,18 +344,44 @@ diff. No file diff is printed until selected. Approval changes the workspace to 
 advances the destination stream with a two-parent seal, and leaves that destination active.
 
 ```text
-dam merge into <DESTINATION> [--diff] [--policy ask|keep-target|prefer-current]
-dam merge review
+dam merge into <DESTINATION> [--diff | --gui] [--policy ask|keep-target|prefer-current]
+dam merge review [--gui]
 ```
 
 - `<DESTINATION>`: stream to merge the current stream into.
-- `--diff`: list changed files without creating a pending proposal or displaying file diffs.
+- `--diff`: list changed files without creating a pending proposal or changing project files. DAM writes/refreshes the generated review artifacts under `.dam/merge_workspace/current/`. It is unavailable while a proposal is pending because the workspace is shared.
+- `--gui`: open `.dam/merge_workspace/current` with the operating system's default folder app while the interactive review remains available in the terminal. Edit files under `proposal/`, then enter `refresh` (or approve directly) to import edits and refresh the diffs. The GUI is not launched for server, headless, or non-terminal sessions.
 - `--policy ask`: leave divergent files marked as conflicts for explicit review (default).
 - `--policy keep-target`: resolve conflicts in favor of the destination stream (`keep-current` is an alias).
 - `--policy prefer-current`: resolve conflicts in favor of the current stream being merged (`prefer-incoming` is an alias).
 - `dam merge review`: reopen a saved proposal.
 
-The review prompt lists only changed paths initially. Enter a file number to display the
+Only one saved merge proposal is supported at a time. Starting another merge while
+`.dam/pending_merge.json` exists is refused, so unresolved choices or external GUI edits cannot be
+silently replaced or its shared review artifacts overwritten. Finish it with `dam merge review` or
+explicitly discard it with the confirmed `dam drain merge_workspace` command first.
+
+A **pending merge proposal** is DAM's saved plan for applying one merge; it is not an applied merge
+and does not change project files. `.dam/pending_merge.json` records the source and destination
+streams, the base/source/destination seal IDs used to calculate the merge, the proposed file
+entries, the selected conflict policy, and conflict paths still needing resolution. Those seal IDs
+let DAM reject approval if either stream has moved since the plan was made. DAM saves this file
+before opening review, so `q`, EOF, or a headless run leaves the plan available for `dam merge review`.
+
+The companion `.dam/merge_workspace/current/` directory is generated review material:
+
+- `manifest.json` describes each changed path, its hashes, conflict state, and relative artifact paths.
+- `files.txt` is a readable summary of the changed paths and their state.
+- `diffs/` contains destination-to-current and destination-to-proposal text diffs when the files are UTF-8 text. Binary files may have no text diff.
+- `proposal/` contains editable copies of the proposed file contents. These are review inputs, not the live project files.
+
+Use the terminal commands to review/resolve, edit via `$VISUAL`/`$EDITOR`, or edit files in
+`proposal/` with another app. `refresh` imports those edits into the saved proposal and regenerates
+the manifest/diffs. Approval also imports them, then checks that conflicts are resolved and the
+stream heads are unchanged, makes an emergency backup, applies the proposed files, and creates the
+merge seal. Until that approval succeeds, the working project remains unchanged.
+
+The review prompt lists only changed paths initially. Enter `g` to open the review folder at any time. Enter a file number to display the
 current-stream and final-proposal diffs; the filenames stay hidden while reviewing diffs until you
 enter `list` (or `l`) to show them again. Use `e <number>` to edit the proposed file with `$VISUAL`/`$EDITOR`,
 `r <file-number> target|current` to choose the destination or current-stream version, `a` to
@@ -376,7 +402,9 @@ Merge remains experimental. Existing sparse seals do not record file-deletion to
 dam merge into release --diff
 dam merge into release --policy ask
 dam merge into release --policy prefer-current
+dam merge into release --gui
 dam merge review
+dam merge review --gui
 ```
 
 ### `export`

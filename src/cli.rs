@@ -295,6 +295,7 @@ pub enum Commands {
     /// EXAMPLES:
     ///   dam merge into release --diff              # List changed files without showing diffs
     ///   dam merge into release                     # Review current stream into release
+    ///   dam merge into release --gui               # Open review workspace in the default folder app
     ///   dam merge review                            # Reopen a saved proposal
     Merge {
         #[command(subcommand)]
@@ -514,15 +515,23 @@ pub enum MergeCommands {
         target: String,
 
         /// List changed files without opening a review or displaying file diffs.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "gui")]
         diff: bool,
+
+        /// Open the merge review workspace in the operating system's default folder app.
+        #[arg(long)]
+        gui: bool,
 
         /// Conflict policy: ask, keep-target, or prefer-current. Legacy spellings are accepted.
         #[arg(long, value_name = "POLICY", value_parser = ["ask", "keep-target", "prefer-current", "keep-current", "prefer-incoming"])]
         policy: Option<String>,
     },
     /// Reopen and finish reviewing a saved merge proposal.
-    Review,
+    Review {
+        /// Open the merge review workspace in the operating system's default folder app.
+        #[arg(long)]
+        gui: bool,
+    },
 }
 #[derive(Subcommand)]
 pub enum StreamCommands {

@@ -1,6 +1,16 @@
 # Changelog
 
-Release notes for DAM 0.7.1.
+Release notes for DAM 0.7.2 and earlier 0.7.x releases.
+
+## DAM 0.7.2 — 2026-12-25
+
+### Merge review and GUI folder workflow
+
+- Added `--gui` to `dam merge into` and `dam merge review`; it opens the generated merge review workspace in the operating system's default folder app. The terminal review remains authoritative, and GUI opening is restricted to interactive user terminals (never server/headless sessions).
+- Added the `g` open-folder and `refresh` review commands. Users can edit proposed copies under `.dam/merge_workspace/current/proposal/` in an external editor, import those edits into the pending merge, and regenerate the review diffs before approval.
+- Documented the distinction between the pending plan (`.dam/pending_merge.json`), generated review artifacts (`.dam/merge_workspace/current/`), editable proposal copies, and live project files. External proposal edits do not touch the live workspace until approval.
+- DAM now refuses to start another merge while one proposal is pending. This includes `--diff`, protecting both saved decisions and the shared review artifacts from being overwritten. Review the existing plan or explicitly discard it with the confirmed `dam drain merge_workspace` command.
+- Expanded merge workflow tests for GUI flags, noninteractive/server restrictions, external proposal edits, and pending-proposal overwrite protection.
 
 ## DAM 0.7.1 — 2026-12-25
 
@@ -111,7 +121,10 @@ Release notes for DAM 0.7.1.
 - `dam creds create --type TYPE --secret-file PATH` provisions credentials from a protected file.
 - `dam-local` installs and runs an isolated optimized release build.
 
-## Earlier changes in this development cycle
+## DAM 0.7.0 — Earlier 0.7.x changes
+
+The earlier 0.7.0 development-cycle notes did not record a release date; the following changes are
+preserved from the previous changelog rather than assigned invented dates.
 
 - Added a local CI script, GitHub Actions test coverage, CLI workflow integration tests, and contributor instructions; formatting and Clippy remain advisory where existing repository issues prevent clean runs.
 - Added safe package-manager-aware updating, an explicit direct updater option, and deferral when a package manager owns the binary.
