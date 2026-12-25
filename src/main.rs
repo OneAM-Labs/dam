@@ -379,10 +379,10 @@ fn main() {
             }
         }
         Commands::Merge { command } => match command {
-            cli::MergeCommands::Into { target, diff, policy } => {
-                commands::merge::run(Some(target), false, diff, policy)
+            cli::MergeCommands::Into { target, diff, gui, policy } => {
+                commands::merge::run(Some(target), false, diff, gui, policy)
             }
-            cli::MergeCommands::Review => commands::merge::run(None, true, false, None),
+            cli::MergeCommands::Review { gui } => commands::merge::run(None, true, false, gui, None),
         }
         Commands::Export { target } => match target {
             cli::ExportTarget::Seal { seal_id, zip } => {

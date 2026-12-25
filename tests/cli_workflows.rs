@@ -101,8 +101,13 @@ fn cli_help_and_version_are_available() {
     let merge_into_help_text = String::from_utf8_lossy(&merge_into_help.stdout);
     assert!(merge_into_help_text.contains("DESTINATION") || merge_into_help_text.contains("<DESTINATION>"));
     assert!(merge_into_help_text.contains("--diff"));
+    assert!(merge_into_help_text.contains("--gui"));
     assert!(merge_into_help_text.contains("--policy"));
     assert!(merge_into_help_text.contains("prefer-current"));
+
+    let merge_review_help = workspace.run(&["merge", "review", "--help"], None);
+    assert!(merge_review_help.status.success());
+    assert!(String::from_utf8_lossy(&merge_review_help.stdout).contains("--gui"));
 
     let update_help = workspace.run(&["update", "--help"], None);
     assert!(update_help.status.success());
@@ -330,37 +335,81 @@ fn merge_diff_is_read_only_and_conflicts_wait_for_interactive_approval() {
     assert!(!String::from_utf8_lossy(&plan.stdout).contains("+incoming version"));
     assert_eq!(fs::read_to_string(workspace.path.join("conflict.txt")).unwrap(), "target workspace content\n");
     assert!(String::from_utf8_lossy(&plan.stdout).contains("not approved"));
+    let saved_pending = fs::read(workspace.path.join(".dam/pending_merge.json")).unwrap();
+    let start_another = workspace.run(&["merge", "into", "feature", "--policy", "prefer-current"], None);
+    assert!(start_another.status.success());
+    assert!(String::from_utf8_lossy(&start_another.stdout).contains("A merge proposal is already pending; refusing to replace it."));
+    assert_eq!(fs::read(workspace.path.join(".dam/pending_merge.json")).unwrap(), saved_pending);
+    let diff_while_pending = workspace.run(&["merge", "into", "feature", "--diff"], None);
+    assert!(String::from_utf8_lossy(&diff_while_pending.stdout).contains("A merge proposal is already pending; refusing to replace it."));
+    assert_eq!(fs::read(workspace.path.join(".dam/pending_merge.json")).unwrap(), saved_pending);
 
+    fs::remove_file(workspace.path.join(".dam/pending_merge.json")).unwrap();
     let apply_headless = workspace.run_with_env(
-        &["merge", "into", "feature", "--policy", "prefer-current"],
+        &[
+            "merge",
+            "into",
+            "feature",
+            "--policy",
+            "prefer-current",
+            "--gui",
+        ],
         None,
         &[("DAM_SERVER_MODE", "1")],
     );
     assert!(apply_headless.status.success());
-    assert!(String::from_utf8_lossy(&apply_headless.stdout).contains("server mode never merges conflicting changes"));
+    assert!(String::from_utf8_lossy(&apply_headless.stdout)
+        .contains("server mode never merges conflicting changes"));
+    assert!(String::from_utf8_lossy(&apply_headless.stdout)
+        .contains("GUI merge review is unavailable in server mode"));
     assert_eq!(fs::read_to_string(workspace.path.join("conflict.txt")).unwrap(), "target workspace content\n");
     assert_eq!(fs::read_to_string(workspace.path.join(".dam/staging.json")).unwrap(), "[\"staged.txt\"]");
 
-    let replan = workspace.run(&["--no-input", "merge", "into", "feature"], None);
+    fs::remove_file(workspace.path.join(".dam/pending_merge.json")).unwrap();
+    let replan = workspace.run(&["--no-input", "merge", "into", "feature", "--gui"], None);
     assert!(replan.status.success());
+    assert!(String::from_utf8_lossy(&replan.stdout)
+        .contains("GUI merge review requires a terminal user session"));
+    assert!(String::from_utf8_lossy(&replan.stdout).contains("proposal remains pending"));
     fs::write(
-        workspace.path.join(".dam/merge_workspace/current/proposal/source_only.txt"),
+        workspace
+            .path
+            .join(".dam/merge_workspace/current/proposal/source_only.txt"),
         "fixed by external reviewer\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.path.join(".dam/merge_workspace/current/proposal/conflict.txt"),
+        "resolved in the GUI proposal editor\n",
     )
     .unwrap();
 
     let approved = workspace.run(
         &["merge", "review"],
-        Some(b"1\nlist\nr 1 current\n1\n2\na\ny\n"),
+        Some(b"refresh\n1\nlist\n1\n2\na\ny\n"),
     );
     assert!(approved.status.success());
     let approved_output = String::from_utf8_lossy(&approved.stdout);
     assert!(approved_output.contains("Final proposal changes:"));
+    assert!(approved_output
+        .contains("Imported edited proposal files and refreshed review diffs."));
     assert!(approved_output.contains("--- feature/conflict.txt"));
     assert!(approved_output.contains("+++ merged-proposal/conflict.txt"));
-    assert_eq!(approved_output.matches("1. unresolved-conflict: conflict.txt").count(), 2);
-    assert_eq!(fs::read_to_string(workspace.path.join("source_only.txt")).unwrap(), "fixed by external reviewer\n");
-    assert_eq!(fs::read_to_string(workspace.path.join("conflict.txt")).unwrap(), "target version\n");
+    assert_eq!(
+        approved_output
+            .matches("1. unresolved-conflict: conflict.txt")
+            .count(),
+        1
+    );
+    assert!(approved_output.contains("resolved-conflict: conflict.txt"));
+    assert_eq!(
+        fs::read_to_string(workspace.path.join("source_only.txt")).unwrap(),
+        "fixed by external reviewer\n"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.path.join("conflict.txt")).unwrap(),
+        "resolved in the GUI proposal editor\n"
+    );
     assert_eq!(fs::read_to_string(workspace.path.join("retained.txt")).unwrap(), "inherited file\n");
     assert_eq!(fs::read_to_string(workspace.path.join(".dam/staging.json")).unwrap(), "[\"staged.txt\"]");
     assert_eq!(fs::read_to_string(workspace.path.join(".dam/CURRENT")).unwrap(), "feature");
