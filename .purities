@@ -2,6 +2,7 @@ src/
 Cargo.toml
 Cargo.lock
 .github/workflows/ci.yml
+dam.toml
 LICENSE
 CONTRIBUTING.md
 README.md
