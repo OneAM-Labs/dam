@@ -1,0 +1,38 @@
+[project]
+name = "dam"
+provider = "rust"
+enforce_password_on_project_import = false
+description = "DAM is a modern developer platform and command-line tool for tracking, snapshotting, and restoring the state of your projects over time. Created by oneam, DAM is written primarily in Rust."
+streams = ["main"]
+releases = ["0.7.2", "0.7.1", "0.7.0", "v0.6.2", "v0.6.0"]
+stable = []
+
+[setup]
+commands = [
+    "cargo build --locked",
+    "cargo test --locked --all-targets"
+]
+
+[profiles.full]
+description = "Full Admin Access"
+include = [
+    "**/*",
+]
+exclude = [
+    ".git/",
+    "target/",
+    ".dam/",
+]
+
+[profiles.contributor]
+description = "Basic Contributor Access"
+include = [
+    "**/*",
+]
+exclude = [
+    ".git/",
+    "target/",
+    ".dam/",
+    "**/.env",
+    "**/*.secret",
+]
